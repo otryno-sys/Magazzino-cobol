@@ -134,3 +134,31 @@ Nessuna incompatibilità accertabile allo stato attuale per assenza dei 4 sorgen
 - `d6fe747` — `test: add automated C/POSIX, COBOL, fault-injection, and build/regression scripts`
 - `a06b6d1` — `docs: update SPEC/CHANGELOG/BUILD and add MAGJRN_FIX_REPORT.md`
 - *(commit corrente)* — `docs: add Phase 3 MAGJRN_FINAL_VALIDATION.md (blocked on missing approved components)`
+
+---
+
+## 8. Integrazione successiva — Hardening e dimostrazione di compatibilita' contratti
+
+Sul branch `hardening/MAGJRN-v0.2-contract-compat` (baseline `fix/MAGJRN-v0.2-audit` preservata con tag `checkpoint/phase3-baseline` su `fd02708`):
+
+- **Hardening applicato:** `HARD-01` (guardie anti-symlink/directory prima di ogni `OPEN` COBOL) e `HARD-02` (limite esplicito `32.000` byte su incapsulamento `#PARZIALE`).
+- **Compatibilita' contratti (Livello 2 — NON originali approvati):** aggiunte implementazioni indipendenti del contratto in `tests/contract_ref/` (`MAGDEF.cpy`, `MAGJRNIF.cpy`, `MAGTIME.cob` ISO-8601/UTC/rollover, `MAGCHK.cob` stretto) e driver `tests/test_contract_compat.cob` (`31/31 PASS`). Gli stub minimali in `tests/stubs/` sono rimasti intatti.
+- **Separazione build:** `./scripts/build.sh --prod` fallisce con exit `1` se mancano i 4 originali (nessun fallback silenzioso).
+- **Risultati eseguiti (`./scripts/run_tests.sh`):**
+  - `CHECK 0/6` (guardia `--prod`): **PASS** (rifiuto confermato senza originali)
+  - `C_POSIX_SUITE` (sorgente reale): **56/56 PASS**
+  - `strace` syscall POSIX (sorgente reale): **4/4 PASS**
+  - `CONTRACT_COMPAT` (`tests/contract_ref/`): **31/31 PASS**
+  - `T-REG-04` (`-fec=data`): **PASS**
+  - `run_regression.py` (`MATRIX`, `T-TX-01`, `AUD-01..09`, `HARD-01/02`, `WS-REC-N=0`, `JRQ-DIR=SPACES`, `T-ORF-03`, `O03/O04`, `T-ARC-01..05`, `M/N/O/B/C/R/T`, `T-FI-PROD`, `T-SHA-03/04`, `STRESS` 6 processi x 25 append = 151 record): **64/64 PASS**
+  - Build legacy `--stubs` + `T-REG-04`: **PASS**
+- **SHA-256 finali:**
+  - `src/MAGJRN.cob`: `4185acdf774e0b2f033fa1ed36923842af68e3015c18e26ee95b3ff8d7b76b26`
+  - `src/mag_posix.c`: `7dd603a454ca908881cb2aae77d19b4f99918ff361a2c99473be1897326c2dba`
+  - `tests/contract_ref/MAGDEF.cpy`: `89fbfe829fe8652f6e953c12e83be6420448c9546191f04736cc97939506892f`
+  - `tests/contract_ref/MAGJRNIF.cpy`: `bc656e69795faa8bd4b65c574ba71bba53f68f120d6b39cc4d2e827dec787eff`
+  - `tests/contract_ref/MAGTIME.cob`: `1793573866b3c94501c379fc5705eda1a7430094e72d54567371b8e22fb7c794`
+  - `tests/contract_ref/MAGCHK.cob`: `c56b0bfbed8b2f99edf3a55fb2b728511f5de54a3f2993654f7289a4b337ad43`
+- **Dettaglio completo:** vedere `docs/MAGJRN_COMPATIBILITY_MATRIX.md`.
+- **Stato finale produzione:** ancora in attesa dei quattro file originali approvati per eseguire la validazione di Livello 1 (`./scripts/build.sh --prod && ./scripts/run_tests.sh`) e del target Linux ARM64 per la validazione runtime nativa.
+

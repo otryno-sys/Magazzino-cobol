@@ -82,12 +82,20 @@ cobc -x -free -I copy -Wall -g -fec=data \
 ## 6. Script automatici di build e regressione
 
 ```bash
-# Compilazione (x86-64 prod + test-hooks + cross-compilazione ARM64 se disponibile)
-./scripts/build.sh
+# Build rigorosa di produzione: richiede i 4 originali in copy/ e src/ (fallisce se mancano)
+./scripts/build.sh --prod
 
-# Build + suite completa C/POSIX + strace + T-REG-04 (-fec=data) + regressione/FI/concorrenza
+# Build di compatibilita' con implementazioni indipendenti del contratto (tests/contract_ref/)
+./scripts/build.sh --contract
+
+# Build legacy con stub minimali (tests/stubs/)
+./scripts/build.sh --stubs
+
+# Suite completa: guardia --prod + C/POSIX + strace + test_contract_compat + T-REG-04 (-fec=data)
+#                 + regressione/adversarial/FI/stress 6 processi + verifica legacy --stubs
 ./scripts/run_tests.sh
 ```
 
-`scripts/build.sh` rileva automaticamente i quattro componenti approvati in `copy/` e `src/`. Se non ancora presenti, utilizza gli stub sintetici separati in `tests/stubs/` segnalandolo esplicitamente in console.
+`scripts/build.sh` non applica mai alcun fallback silenzioso in modalita' `--prod`. Gli artefatti intermedi generati da `cobc -g` vengono confinati in `build/`.
+
 

@@ -38,3 +38,12 @@ Moduli invariati: `copy/MAGDEF.cpy` (v0.2), `copy/MAGJRNIF.cpy` (v0.1), `src/MAG
 - **`AUD-05` (ALTO):** In `RECOVER-COMMITTING`, `RECOVER-PREPARED` e `RECOVER-ROLLING-BACK`, verificati esplicitamente `WS-RC = RC-JOURNAL-PARTIAL`, `WS-NREC`, `WS-TAIL-LEN` e `WS-LAST-CHK` dopo `SCAN-ALT`.
 - **`AUD-07` / `AUD-09` / `AUD-10` / `AUD-12` (MEDIO/BASSO):** Esteso `CHECK-TRACES` a `.prerecupero.tmp`, `.rec.tx.tmp` e `.orfano.001..999`; anticipato `MANIFEST-LOAD` in `DO-HISTORY` e `DO-QUERY`; aggiunta verifica `(st_dev, st_ino)` pre/post-`fsync` in `MAG_FSYNC_FILE`; differenziati i prefissi `BACKUP=` / `ORFANO=` in `ARCHIVE-FILE`.
 
+## Hardening avversariale e compatibilita' contratti (branch `hardening/MAGJRN-v0.2-contract-compat`)
+
+- **`HARD-01` (ALTO):** Aggiunta guardia anti-symlink/directory (`CHECK-EXISTS-POSIX`) prima di ogni `OPEN` COBOL in `SCAN-JOURNAL`, `SCAN-THRESHOLDS`, `BUILD-AND-WRITE`, `BACKUP-WRITE`, `WRITE-NEW-JOURNAL`, `ROLLBACK-WRITE-TEMP`, `MANIFEST-WRITE` e `ORPHAN-WRITE-TEMP`.
+- **`HARD-02` (MEDIO):** In `ORPHAN-FIND-EXISTING`, bloccato l'incapsulamento `#PARZIALE` con `WS-O-REMAIN > 32000 OR WS-NEED > 32768` restituendo `RC-IO-ERROR` (`ORFANO_CAPACITA`).
+- **Compatibilita' indipendente (`tests/contract_ref/`):** Create implementazioni indipendenti del contratto (`MAGDEF.cpy`, `MAGJRNIF.cpy`, `MAGTIME.cob` con rollover UTC/bisestili/fusi, `MAGCHK.cob` con controlli stretti) e driver `tests/test_contract_compat.cob` (`31/31 PASS`), lasciando `tests/stubs/` intatto.
+- **Separazione rigorosa build (`scripts/build.sh`):** Introdotte modalita' esplicite `--prod` (nessun fallback), `--contract`, `--stubs`; confinati i file intermedi di `cobc -g` in `build/`.
+- **Suite estesa (`tests/run_regression.py`):** Portata a `64/64 PASS` (matrice operazioni `A/V/S/H/Q`, `T-TX-01`, duplicato idempotente cross-timezone, `HARD-01`/`HARD-02`, `WS-REC-N=0`, `JRQ-DIR=SPACES`, `T-ORF-03`, rotazione `.orfano` con `O03`/`O04`, `T-ARC-01/02/03/05`, stress concorrenza 6 processi x 25 append = 151 record).
+
+

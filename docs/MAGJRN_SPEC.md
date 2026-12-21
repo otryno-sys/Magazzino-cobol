@@ -211,4 +211,10 @@ Modello multi-thread: `MAGJRN.cob` usa `WORKING-STORAGE` statica e non e' rientr
 
 ## 11. Verifiche obbligatorie in ambiente GnuCOBOL
 
-Rimangono da verificare su compilazione ed esecuzione reale (x86-64 e ARM64): risoluzione `COPY "MAGDEF.cpy"`, collegamento con `MAGTIME`/`MAGCHK`/`mag_posix.c`, `T-CONC-*`, `T-POS-*`, `T-FI-*`, `T-ERR-*`, `T-SHA-*`, `T-REN-FB-*` e misure `T-PERF-*`.
+Rimangono da verificare su compilazione ed esecuzione reale (x86-64 e ARM64): risoluzione `COPY "MAGDEF.cpy"` contro i 4 originali approvati, vettori `G6`/`R7` sul vero `MAGCHK.cob`, e misure `T-PERF-*` / runtime su ARM64.
+
+Hardening aggiuntivo (branch `hardening/MAGJRN-v0.2-contract-compat`):
+- **`HARD-01`:** ogni `OPEN` COBOL su file dati o temporanei e' preceduto da verifica `CHECK-EXISTS-POSIX` (`lstat` + rifiuto symlink/directory/errori).
+- **`HARD-02`:** l'incapsulamento in `#PARZIALE` e' rifiutato con `RC-IO-ERROR` (`ORFANO_CAPACITA`) se i byte troncati superano `32.000` o il file totale supererebbe `32.768`.
+- **Matrice contratti:** vedere `docs/MAGJRN_COMPATIBILITY_MATRIX.md` per la distinzione tra verifiche su originali, su `tests/contract_ref/`, su `tests/stubs/` e aspetti ancora non verificati.
+
