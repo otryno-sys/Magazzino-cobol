@@ -162,3 +162,42 @@ Sul branch `hardening/MAGJRN-v0.2-contract-compat` (baseline `fix/MAGJRN-v0.2-au
 - **Dettaglio completo:** vedere `docs/MAGJRN_COMPATIBILITY_MATRIX.md`.
 - **Stato finale produzione:** ancora in attesa dei quattro file originali approvati per eseguire la validazione di Livello 1 (`./scripts/build.sh --prod && ./scripts/run_tests.sh`) e del target Linux ARM64 per la validazione runtime nativa.
 
+---
+
+## 9. Verifica avversaria e compatibilita' indipendente (`adversarial/MAGJRN-v0.2-compat-audit`)
+
+Sul branch `adversarial/MAGJRN-v0.2-compat-audit` (tag preservati: `checkpoint/phase3-baseline` su `fd02708`, `checkpoint/phase4-hardening` su `766abca`; branch preservati: `fix/MAGJRN-v0.2-audit`, `hardening/MAGJRN-v0.2-contract-compat`):
+
+- **Difetti reali riprodotti PRIMA del fix e risolti:**
+  - `ADV-01` (CRITICO, `src/mag_posix.c`): self-rename e alias `/dir/foo -> /dir/./foo` cancellavano il file via `unlink(csrc)`.
+  - `ADV-02` (ALTO, `src/MAGJRN.cob`): `READ-FILE` seguiva symlink su `movimenti.dat.orfano`; aggiunto `CHECK-EXISTS-POSIX` prima di `OPEN` e reset `MOVE "N" TO WS-EXISTS` in `WHEN "35"` (TOCTOU).
+  - `ADV-03` (ALTO, `src/mag_posix.c`): `MAG_SHA256_FILE` e `MAG_COMPARE_FILES` sovrascrivevano `lstat` con `fstat` senza verificare `(st_dev, st_ino)`; ora rilevano sostituzioni concorrenti con `ESTALE`.
+  - `ADV-04` (MEDIO, `src/mag_posix.c`): `MAG_RENAME_NOREPLACE` accettava sorgente symlink; ora restituisce `ELOOP` (e `EINVAL` per non regolari).
+- **Nuove suite indipendenti e differenziali eseguite (`./scripts/run_tests.sh`, 8 stadi):**
+  - `CHECK 0/8` (guardia `--prod` senza originali): **PASS**
+  - `TEST 1/8` `C_POSIX_SUITE`: **62/62 PASS** (`ADV-01a..d`, `ADV-04`, `ADV-03` con `ESTALE` reale su race concorrente senza hook)
+  - `TEST 2/8` `strace`: **4/4 PASS**
+  - `TEST 3/8` `ABI_LAYOUT`: `ascii` (3584B, `SHIFT=0`, **52/52 PASS**), `ebcdic` (3584B, `SHIFT=0`, **52/52 PASS**), `sls` (3587B, `SHIFT=3`, **52/52 PASS**), `MAGJRN.cob` end-to-end con `JRS-STOCK SIGN LEADING SEPARATE` (3587B) **PASS**
+  - `TEST 4/8` Oracoli differenziali indipendenti Python: `DIFF_MAGCHK` **451/451 PASS**, `DIFF_MAGTIME` **109/109 PASS**
+  - `TEST 5/8` `CONTRACT_COMPAT`: **31/31 PASS**
+  - `TEST 6/8` `T-REG-04 (-fec=data)`: **PASS** (`CASE1=01 CASE2=01`)
+  - `TEST 7/8` `run_regression.py` (inclusi `INDEP_VALIDATOR`, `ADV-02`, `T-ERR-01..05`, `T-FI-B02`, `ADV-ENV`, `ADV-TX`, `ADV-IDEMP`, `ADV-ASCII`): **78/78 PASS**
+  - `TEST 8/8` Build legacy `--stubs` + `T-REG-04`: **PASS**
+- **SHA-256 finali (dopo i fix `ADV-01..ADV-04` e `READ-FILE` `WHEN "35"`):**
+  - `src/MAGJRN.cob`: `a1c032b6160ad3e91a3d729fbef3d438eef5944b56549a22fed67a11ce95238b`
+  - `src/mag_posix.c`: `2d0dd8ced92d0ebbc260c2f11b09c201fc570f7afa7a829766045c7503543933`
+  - `tests/test_abi_cobol.cob`: `4f8e2e49bf33f4a4f451201188ff7f5b11e132786d654b179288f57ec3c31f41`
+  - `tests/test_abi_layout.c`: `0bf6398863cf622bd9fce724d42f0f07b33f47156c34427bce2a0086169385c6`
+  - `tests/harness_magchk.cob`: `58268bf84e1ff480188e1c164fc82b9f6284fa628e30f4481f2caeb20de68f93`
+  - `tests/test_diff_magchk.py`: `aa91637456ea7874335c6849c7e82159b391ab77219a6589c0544f640034bbf4`
+  - `tests/harness_magtime.cob`: `a8529e75cd71f5f75eec855312ed079d0e9a7b77ff24d1f2c2449c555a85faf4`
+  - `tests/test_diff_magtime.py`: `4ebd4ad76def29a9b0a6e16569d6f89906b60d62456a16727f31842bf096574e`
+  - `tests/test_mag_posix.c`: `6dbfde464e2868618987c8d113503915654ebb2b53c6a468613af39594987aea`
+  - `tests/run_regression.py`: `963f99c26fadd58d01bf618e392d53729050d6595bb11714f12b60b8`
+  - `scripts/build.sh`: `fbc1a83e08c7e889bbadf3ade6c792cbc034b2a0d4c59161e487554285e9d940`
+  - `scripts/run_tests.sh`: `177ff0e9cdaf6c0eb2a7e7667f178afa518f78e4575c8c292995ae741de99442`
+  - `tests/contract_ref/*` e `tests/stubs/*`: **invariati** rispetto alla Sezione 2.2 e Sezione 8.
+- **Classificazione complessiva:** **BLOCCATA PER VALIDAZIONE FINALE DI PRODUZIONE** (mancano ancora i 4 sorgenti originali approvati e il runtime ARM64 nativo; nessun difetto critico/alto aperto sui sorgenti `src/MAGJRN.cob` e `src/mag_posix.c`).
+- **Matrice aggiornata:** vedere `docs/MAGJRN_COMPATIBILITY_MATRIX.md`.
+
+

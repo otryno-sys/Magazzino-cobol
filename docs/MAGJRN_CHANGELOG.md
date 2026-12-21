@@ -46,4 +46,17 @@ Moduli invariati: `copy/MAGDEF.cpy` (v0.2), `copy/MAGJRNIF.cpy` (v0.1), `src/MAG
 - **Separazione rigorosa build (`scripts/build.sh`):** Introdotte modalita' esplicite `--prod` (nessun fallback), `--contract`, `--stubs`; confinati i file intermedi di `cobc -g` in `build/`.
 - **Suite estesa (`tests/run_regression.py`):** Portata a `64/64 PASS` (matrice operazioni `A/V/S/H/Q`, `T-TX-01`, duplicato idempotente cross-timezone, `HARD-01`/`HARD-02`, `WS-REC-N=0`, `JRQ-DIR=SPACES`, `T-ORF-03`, rotazione `.orfano` con `O03`/`O04`, `T-ARC-01/02/03/05`, stress concorrenza 6 processi x 25 append = 151 record).
 
+## Verifica avversaria e compatibilita' indipendente (branch `adversarial/MAGJRN-v0.2-compat-audit`)
+
+- **`ADV-01` (CRITICO, `src/mag_posix.c`):** In `MAG_RENAME_NOREPLACE`, aggiunti `split_parent_base`, `is_same_dirent` e `same_distinct_hardlink` (`st_nlink >= 2 && !is_same_dirent`): bloccato il self-rename/alias (es. `/dir/foo -> /dir/./foo`) che provocava la cancellazione silenziosa del file via `unlink(csrc)`.
+- **`ADV-02` (ALTO, `src/MAGJRN.cob`):** Aggiunta guardia `CHECK-EXISTS-POSIX` prima di `OPEN INPUT RDB-FILE` in `READ-FILE` per impedire di seguire symlink su `movimenti.dat.orfano`, e aggiunto `MOVE "N" TO WS-EXISTS` in `WHEN "35"` per gestire il caso TOCTOU di sparizione tra `lstat` e `OPEN`.
+- **`ADV-03` (ALTO, `src/mag_posix.c`):** Separati `st_lstat`/`sta_lstat`/`stb_lstat` da `fstat` in `MAG_SHA256_FILE` e `MAG_COMPARE_FILES`, rilevando sostituzioni concorrenti tra `lstat` e `open` con `ESTALE`.
+- **`ADV-04` (MEDIO, `src/mag_posix.c`):** In `MAG_RENAME_NOREPLACE`, rifiutate sorgenti symlink (`ELOOP`) e non regolari (`EINVAL`).
+- **Nuove verifiche ABI e differenziali (`scripts/build.sh`, `scripts/run_tests.sh`):**
+  - `tests/test_abi_cobol.cob` + `tests/test_abi_layout.c`: verifica byte-per-byte di `MAGDEF`/`MAGJRNIF`, `JRS-BLOCK` 3584B (`-fsign=ascii`/`-fsign=ebcdic`) vs 3587B (`SIGN LEADING SEPARATE`), ed esecuzione end-to-end di `MAGJRN.cob` con 3587B.
+  - `tests/harness_magchk.cob` + `tests/test_diff_magchk.py`: oracolo Python indipendente (`451/451 PASS`).
+  - `tests/harness_magtime.cob` + `tests/test_diff_magtime.py`: oracolo Python `datetime.fromisoformat` (`109/109 PASS`).
+  - `tests/test_mag_posix.c` (`62/62 PASS`, inclusi `ADV-01a..d`, `ADV-04` e race reale `ADV-03`) e `tests/run_regression.py` (`78/78 PASS`, inclusi `INDEP_VALIDATOR`, `ADV-02`, `T-ERR-01..05` con `T-ERR-03` su `V`/`LOCK_RILASCIO`, `T-FI-B02`, `ADV-ENV`, `ADV-TX`, `ADV-IDEMP`, `ADV-ASCII`).
+
+
 
