@@ -4,13 +4,36 @@
     android:height="48dp"
     android:viewportWidth="48"
     android:viewportHeight="48">
+    <!-- Outer dark chassis -->
     <path
-        android:fillColor="#1B365D"
-        android:pathData="M6,6h36v36h-36z" />
+        android:fillColor="#0B0D0C"
+        android:pathData="M2,2h44v44h-44z" />
+    <!-- Brushed metallic bezel -->
     <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M11,14h26v4h-26zM11,22h26v4h-26zM11,30h16v4h-16z" />
+        android:fillColor="#313B36"
+        android:pathData="M4,4h40v40h-40z" />
     <path
-        android:fillColor="#4CAF50"
-        android:pathData="M31,29h6v6h-6z" />
+        android:fillColor="#141816"
+        android:pathData="M5.5,5.5h37v37h-37z" />
+    <!-- Engraved nameplate strip -->
+    <path
+        android:fillColor="#252C28"
+        android:pathData="M6,6h36v8h-36z" />
+    <!-- Corner rivets -->
+    <path android:fillColor="#3C4742" android:pathData="M8,9m-1.1,0a1.1,1.1 0 1,0 2.2,0a1.1,1.1 0 1,0 -2.2,0" />
+    <path android:fillColor="#3C4742" android:pathData="M40,9m-1.1,0a1.1,1.1 0 1,0 2.2,0a1.1,1.1 0 1,0 -2.2,0" />
+    <!-- Upper jewel indicator lamp bank (phosphor green + amber) -->
+    <path android:fillColor="#6FD18C" android:pathData="M12,21m-2.3,0a2.3,2.3 0 1,0 4.6,0a2.3,2.3 0 1,0 -4.6,0" />
+    <path android:fillColor="#2A4D36" android:pathData="M20,21m-2.3,0a2.3,2.3 0 1,0 4.6,0a2.3,2.3 0 1,0 -4.6,0" />
+    <path android:fillColor="#6FD18C" android:pathData="M28,21m-2.3,0a2.3,2.3 0 1,0 4.6,0a2.3,2.3 0 1,0 -4.6,0" />
+    <path android:fillColor="#D9A14A" android:pathData="M36,21m-2.3,0a2.3,2.3 0 1,0 4.6,0a2.3,2.3 0 1,0 -4.6,0" />
+    <!-- Register bars -->
+    <path android:fillColor="#0F1211" android:pathData="M9,27h30v5h-30z" />
+    <path android:fillColor="#6FD18C" android:pathData="M11,28.5h3v2h-3zM16,28.5h3v2h-3zM26,28.5h3v2h-3z" />
+    <path android:fillColor="#2A4D36" android:pathData="M21,28.5h3v2h-3zM31,28.5h3v2h-3z" />
+    <!-- Console tactile switches -->
+    <path android:fillColor="#202724" android:pathData="M9,35h8v5h-8zM20,35h8v5h-8zM31,35h8v5h-8z" />
+    <path android:fillColor="#6FD18C" android:pathData="M9,35h8v1.2h-8z" />
+    <path android:fillColor="#4C5953" android:pathData="M20,35h8v1.2h-8z" />
+    <path android:fillColor="#D9A14A" android:pathData="M31,35h8v1.2h-8z" />
 </vector>
