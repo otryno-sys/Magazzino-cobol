@@ -828,17 +828,83 @@ void MAG_RENAME_REPLACE(const char *src, const int32_t *slen,
  * 7. MAG_RENAME_NOREPLACE
  *    Primaria: renameat2(..., RENAME_NOREPLACE)
  *    Fallback: link(src, dst) -> fsync(dst_dir) -> unlink(src) -> fsync(src_dir)
- *    Idempotenza (AUD-03): se csrc e cdst esistono entrambi come file regolari
- *    e puntano allo stesso (st_dev, st_ino) (es. crash post-link), completa
- *    fsync(dst_dir) -> unlink(csrc) -> fsync(src_dir). Se inode diversi,
- *    restituisce sempre POSIX_RC_EXISTS (EEXIST).
+ *    Idempotenza (AUD-03 / ADV-01): se csrc e cdst sono DUE voci di directory
+ *    distinte (is_same_dirent == 0), entrambi file regolari, stesso
+ *    (st_dev, st_ino) e st_nlink >= 2 (es. crash post-link), completa
+ *    fsync(dst_dir) -> unlink(csrc) -> fsync(src_dir). Se stessa voce di
+ *    directory (es. foo/foo o foo/./foo) rifiuta con POSIX_RC_INVAL (EINVAL)
+ *    senza mai rimuovere il file. Se inode diversi, restituisce POSIX_RC_EXISTS.
+ *    ADV-04: rifiuta sorgente symlink (ELOOP) o non regolare (EINVAL).
  * ------------------------------------------------------------ */
-static int same_regular_inode(const char *csrc, const char *cdst) {
+static int split_parent_base(const char *cpath, char *parent, size_t pcap,
+                             char *base, size_t bcap) {
+    size_t len = strlen(cpath);
+    const char *slash;
+    if (len == 0) {
+        return -1;
+    }
+    /* Rifiuta slash finale, "." o ".." come destinazione/sorgente di rename file */
+    if (cpath[len - 1] == '/') {
+        return -1;
+    }
+    slash = strrchr(cpath, '/');
+    if (slash == NULL) {
+        if (pcap < 2 || len >= bcap) {
+            return -1;
+        }
+        parent[0] = '.';
+        parent[1] = '\0';
+        memcpy(base, cpath, len + 1);
+    } else {
+        size_t plen = (slash == cpath) ? 1 : (size_t)(slash - cpath);
+        const char *b = slash + 1;
+        size_t blen = strlen(b);
+        if (plen >= pcap || blen == 0 || blen >= bcap) {
+            return -1;
+        }
+        memcpy(parent, cpath, plen);
+        parent[plen] = '\0';
+        memcpy(base, b, blen + 1);
+    }
+    if (strcmp(base, ".") == 0 || strcmp(base, "..") == 0) {
+        return -1;
+    }
+    return 0;
+}
+
+static int is_same_dirent(const char *csrc, const char *cdst) {
+    char ps[MAG_PATH_MAX], pd[MAG_PATH_MAX];
+    char bs[MAG_PATH_MAX], bd[MAG_PATH_MAX];
+    struct stat st_ps, st_pd;
+
+    if (strcmp(csrc, cdst) == 0) {
+        return 1;
+    }
+    if (split_parent_base(csrc, ps, sizeof(ps), bs, sizeof(bs)) != 0 ||
+        split_parent_base(cdst, pd, sizeof(pd), bd, sizeof(bd)) != 0) {
+        return 1; /* failsafe: non rischiare mai un unlink ambiguo */
+    }
+    if (strcmp(bs, bd) != 0) {
+        return 0;
+    }
+    if (stat(ps, &st_ps) != 0 || stat(pd, &st_pd) != 0) {
+        return 0;
+    }
+    return (st_ps.st_dev == st_pd.st_dev && st_ps.st_ino == st_pd.st_ino) ? 1 : 0;
+}
+
+static int same_distinct_hardlink(const char *csrc, const char *cdst) {
     struct stat st_s, st_d;
+    if (is_same_dirent(csrc, cdst)) {
+        return 0;
+    }
     if (lstat(csrc, &st_s) != 0 || lstat(cdst, &st_d) != 0) {
         return 0;
     }
     if (!S_ISREG(st_s.st_mode) || !S_ISREG(st_d.st_mode)) {
+        return 0;
+    }
+    if (st_s.st_nlink < 2 || st_d.st_nlink < 2) {
         return 0;
     }
     return (st_s.st_dev == st_d.st_dev && st_s.st_ino == st_d.st_ino) ? 1 : 0;
@@ -888,7 +954,30 @@ void MAG_RENAME_NOREPLACE(const char *src, const int32_t *slen,
     }
 #endif
 
-    if (lstat(csrc, &st) == 0 && is_inode_locked(st.st_dev, st.st_ino)) {
+    /* ADV-01: rifiuta self-rename / alias sulla stessa voce di directory */
+    if (is_same_dirent(csrc, cdst)) {
+        *out_rc = POSIX_RC_INVAL;
+        *out_errno = EINVAL;
+        return;
+    }
+
+    /* ADV-04: la sorgente deve esistere ed essere un file regolare (no symlink) */
+    if (lstat(csrc, &st) != 0) {
+        *out_rc = POSIX_RC_IOERR;
+        *out_errno = errno;
+        return;
+    }
+    if (S_ISLNK(st.st_mode)) {
+        *out_rc = POSIX_RC_IOERR;
+        *out_errno = ELOOP;
+        return;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        *out_rc = POSIX_RC_IOERR;
+        *out_errno = EINVAL;
+        return;
+    }
+    if (is_inode_locked(st.st_dev, st.st_ino)) {
         *out_rc = POSIX_RC_INVAL;
         *out_errno = EBUSY;
         return;
@@ -909,7 +998,7 @@ void MAG_RENAME_NOREPLACE(const char *src, const int32_t *slen,
             return;
         }
         if (errno == EEXIST) {
-            if (same_regular_inode(csrc, cdst)) {
+            if (same_distinct_hardlink(csrc, cdst)) {
                 /* Ripresa idempotente di un link() interrotto prima di unlink() */
                 already_linked = 1;
             } else {
@@ -950,7 +1039,7 @@ void MAG_RENAME_NOREPLACE(const char *src, const int32_t *slen,
     if (!already_linked) {
         if (link(csrc, cdst) != 0) {
             int err = errno;
-            if (err == EEXIST && same_regular_inode(csrc, cdst)) {
+            if (err == EEXIST && same_distinct_hardlink(csrc, cdst)) {
                 already_linked = 1;
             } else {
                 (void)close(dst_dir_fd);
@@ -1158,7 +1247,7 @@ void MAG_SHA256_FILE(const char *path, const int32_t *path_len,
                      const int64_t *exp_len, char *out_hex,
                      int32_t *out_rc, int32_t *out_errno) {
     char cpath[MAG_PATH_MAX];
-    struct stat st_before;
+    struct stat st_lstat, st_before;
     uint8_t buf[MAG_IO_CHUNK];
     mag_sha256_ctx_t ctx;
     int fd;
@@ -1174,22 +1263,22 @@ void MAG_SHA256_FILE(const char *path, const int32_t *path_len,
         return;
     }
 
-    if (lstat(cpath, &st_before) != 0) {
+    if (lstat(cpath, &st_lstat) != 0) {
         *out_rc = POSIX_RC_IOERR;
         *out_errno = errno;
         return;
     }
-    if (S_ISLNK(st_before.st_mode)) {
+    if (S_ISLNK(st_lstat.st_mode)) {
         *out_rc = POSIX_RC_IOERR;
         *out_errno = ELOOP;
         return;
     }
-    if (!S_ISREG(st_before.st_mode)) {
+    if (!S_ISREG(st_lstat.st_mode)) {
         *out_rc = POSIX_RC_IOERR;
         *out_errno = EINVAL;
         return;
     }
-    if (is_inode_locked(st_before.st_dev, st_before.st_ino)) {
+    if (is_inode_locked(st_lstat.st_dev, st_lstat.st_ino)) {
         *out_rc = POSIX_RC_INVAL;
         *out_errno = EBUSY;
         return;
@@ -1212,6 +1301,14 @@ void MAG_SHA256_FILE(const char *path, const int32_t *path_len,
         (void)close(fd);
         *out_rc = POSIX_RC_IOERR;
         *out_errno = EINVAL;
+        return;
+    }
+    /* ADV-03: rileva sostituzione del file tra lstat e open */
+    if (st_before.st_dev != st_lstat.st_dev ||
+        st_before.st_ino != st_lstat.st_ino) {
+        (void)close(fd);
+        *out_rc = POSIX_RC_IOERR;
+        *out_errno = ESTALE;
         return;
     }
     if (is_inode_locked(st_before.st_dev, st_before.st_ino)) {
@@ -1315,7 +1412,7 @@ void MAG_COMPARE_FILES(const char *path_a, const int32_t *alen,
                        int32_t *out_rc, int32_t *out_errno) {
     char ca[MAG_PATH_MAX];
     char cb[MAG_PATH_MAX];
-    struct stat sta, stb;
+    struct stat sta_lstat, stb_lstat, sta, stb;
     uint8_t bufa[MAG_IO_CHUNK];
     uint8_t bufb[MAG_IO_CHUNK];
     int fda = -1, fdb = -1;
@@ -1334,23 +1431,23 @@ void MAG_COMPARE_FILES(const char *path_a, const int32_t *alen,
         return;
     }
 
-    if (lstat(ca, &sta) != 0 || lstat(cb, &stb) != 0) {
+    if (lstat(ca, &sta_lstat) != 0 || lstat(cb, &stb_lstat) != 0) {
         *out_rc = POSIX_RC_IOERR;
         *out_errno = errno;
         return;
     }
-    if (S_ISLNK(sta.st_mode) || S_ISLNK(stb.st_mode)) {
+    if (S_ISLNK(sta_lstat.st_mode) || S_ISLNK(stb_lstat.st_mode)) {
         *out_rc = POSIX_RC_IOERR;
         *out_errno = ELOOP;
         return;
     }
-    if (!S_ISREG(sta.st_mode) || !S_ISREG(stb.st_mode)) {
+    if (!S_ISREG(sta_lstat.st_mode) || !S_ISREG(stb_lstat.st_mode)) {
         *out_rc = POSIX_RC_IOERR;
         *out_errno = EINVAL;
         return;
     }
-    if (is_inode_locked(sta.st_dev, sta.st_ino) ||
-        is_inode_locked(stb.st_dev, stb.st_ino)) {
+    if (is_inode_locked(sta_lstat.st_dev, sta_lstat.st_ino) ||
+        is_inode_locked(stb_lstat.st_dev, stb_lstat.st_ino)) {
         *out_rc = POSIX_RC_INVAL;
         *out_errno = EBUSY;
         return;
@@ -1384,6 +1481,15 @@ void MAG_COMPARE_FILES(const char *path_a, const int32_t *alen,
         (void)close(fdb);
         *out_rc = POSIX_RC_IOERR;
         *out_errno = EINVAL;
+        return;
+    }
+    /* ADV-03: rileva sostituzione dei file tra lstat e open */
+    if (sta.st_dev != sta_lstat.st_dev || sta.st_ino != sta_lstat.st_ino ||
+        stb.st_dev != stb_lstat.st_dev || stb.st_ino != stb_lstat.st_ino) {
+        (void)close(fda);
+        (void)close(fdb);
+        *out_rc = POSIX_RC_IOERR;
+        *out_errno = ESTALE;
         return;
     }
     if (is_inode_locked(sta.st_dev, sta.st_ino) ||
