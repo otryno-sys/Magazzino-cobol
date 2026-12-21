@@ -58,5 +58,13 @@ Moduli invariati: `copy/MAGDEF.cpy` (v0.2), `copy/MAGJRNIF.cpy` (v0.1), `src/MAG
   - `tests/harness_magtime.cob` + `tests/test_diff_magtime.py`: oracolo Python `datetime.fromisoformat` (`109/109 PASS`).
   - `tests/test_mag_posix.c` (`62/62 PASS`, inclusi `ADV-01a..d`, `ADV-04` e race reale `ADV-03`) e `tests/run_regression.py` (`78/78 PASS`, inclusi `INDEP_VALIDATOR`, `ADV-02`, `T-ERR-01..05` con `T-ERR-03` su `V`/`LOCK_RILASCIO`, `T-FI-B02`, `ADV-ENV`, `ADV-TX`, `ADV-IDEMP`, `ADV-ASCII`).
 
+## MAGJRN Android Alpha 0.1 (branch `android/MAGJRN-alpha-0.1`)
+
+- **Cross-compilazione statica ARM64 (`scripts/build_android_deps.sh`, `scripts/build_android_native.sh`):** compilati GMP 6.3.0 e GnuCOBOL 3.1.2 (`libcob.a`) senza patch per `aarch64-linux-android26` e `aarch64-linux-gnu`; sorgenti COBOL transpilati con `cobc -C -free -fstatic-call`. `src/MAGJRN.cob` e `src/mag_posix.c` invariati byte-per-byte rispetto a `057dea1` (0 warning su Android Bionic API 26 con `-Wall -Wextra -Werror`).
+- **Bridge JNI & Core Java puro:** `android/app/src/main/cpp/magjrn_jni.c` (mutex globale, `TMPDIR` su `getCacheDir()`, nessuna logica business) e classi `com.otryno.magjrn.{nativebridge,core}.*` con thread singolo `"magjrn-engine"` per serializzazione e coerenza `pthread_self()` su `K`/`U`.
+- **App Android Alpha 0.1 (`android/`):** UI minimale framework puro (`MainActivity.java`) con tab `Giacenze`, `Movimento`, `Storico`, `Integrità`, barra diagnostica verde/rossa, log tecnico, `allowBackup=false`, allineamento pagine 16 KB (`LOAD 0x4000`). APK prodotta: `android/dist/MAGJRN-Android-Alpha-0.1-arm64-v8a.apk` (692 KB, firmata v2, `zipalign` OK).
+- **Verifiche e kit dispositivo:** `scripts/test_android_host_jni.sh` (`27/27 PASS` inclusi `SIGKILL`, 10/10 hook FI e `prlimit --fsize=100`), `scripts/test_arm64_qemu.sh` (`62/62` C/POSIX + `15/15` selftest COBOL AArch64), `scripts/android_device_test.sh` + `magjrn_android_selftest_arm64` pronti per smartphone fisico. Dettagli in `docs/ANDROID_ALPHA_0.1_REPORT.md`.
+
+
 
 
