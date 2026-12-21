@@ -1,0 +1,136 @@
+# MAGJRN v0.2 — Rapporto di Validazione Finale (Fase 3)
+
+**Data:** 2026-12-21  
+**Branch Git:** `fix/MAGJRN-v0.2-audit` (nessun push, nessun merge in `main`)  
+**Stato effettivo della validazione finale:** **NON COMPLETATA / BLOCCATA DA COMPONENTI APPROVATI ASSENTI**
+
+> **Dichiarazione di conformità:** i test COBOL di seguito riportati sono stati eseguiti con gli stub sintetici in `tests/stubs/` perché i quattro componenti originali approvati non sono presenti nell'ambiente locale. Pertanto **la validazione finale di produzione NON è dichiarata superata**.
+
+---
+
+## 1. Ricerca locale e elenco dei file recuperati
+
+È stata eseguita una ricerca esaustiva nell'ambiente locale accessibile:
+- directory di lavoro e repository (`/home/antigravity/otryno-sys/Magazzino-cobol`);
+- directory upload (`/home/antigravity/upload/`);
+- directory di audit/scratch (`/home/antigravity/.gemini/jetski/brain/.../scratch/audit_magjrn/`);
+- archivi ZIP locali (`find /home/antigravity /tmp -iname "*.zip"`);
+- path di sistema (`/tmp`, `/var`, `/opt`, `/mnt`, `/srv`);
+- cronologia Git locale e remota (`git branch -a`, `git tag -l`, `git stash list`, `git reflog --all`, `git rev-list --objects --all`, `git ls-remote origin`).
+
+### 1.1 Componenti originali approvati recuperati: **0 su 4**
+
+| Componente richiesto | Versione attesa | Esito ricerca | Provenienza / Note |
+|---|---|---|---|
+| `copy/MAGDEF.cpy` | v0.2 | **MANCANTE** | Non presente in upload, ZIP, filesystem locale né Git (`origin` vuoto). |
+| `copy/MAGJRNIF.cpy` | v0.1 | **MANCANTE** | Non presente in upload, ZIP, filesystem locale né Git (`origin` vuoto). |
+| `src/MAGTIME.cob` | v0.1 | **MANCANTE** | Non presente in upload, ZIP, filesystem locale né Git (`origin` vuoto). |
+| `src/MAGCHK.cob` | v0.1 | **MANCANTE** | Non presente in upload, ZIP, filesystem locale né Git (`origin` vuoto). |
+
+### 1.2 File omonimi presenti localmente (NON autentici — esclusi dalla produzione)
+
+Gli unici file con tali nomi presenti nella VM sono gli **stub sintetici** creati durante la Fase 1 (`scratch/audit_magjrn/audit_stubs/`) e la Fase 2 (`tests/stubs/`), entrambi marcati esplicitamente `SYNTHETIC TEST STUB — NOT APPROVED PRODUCTION MODULE`. In conformità ai vincoli della Fase 3:
+- **non sono stati copiati** in `copy/` o `src/`;
+- **non sono stati dichiarati autentici**;
+- **sono stati conservati** in `tests/stubs/`.
+
+Nessuna alternativa autentica è risultata presente nell'ambiente locale. L'unico archivio ZIP presente (`/home/antigravity/upload/6d81ad3d-b30f-4058-a12c-bd577643189f/MAGJRN_v0.2_consegna.zip`) contiene esclusivamente i 6 file candidati MAGJRN v0.2.
+
+---
+
+## 2. Hash SHA-256
+
+### 2.1 Sorgenti reali MAGJRN v0.2 (corretti in Fase 2) e archivio originale
+
+| File | Tipo | SHA-256 |
+|---|---|---|
+| `src/MAGJRN.cob` | Sorgente reale (corretto Fase 2) | `a131c6af57ff640f3266eb388ea7df363baa75640f08207497c66df522ffd589` |
+| `src/mag_posix.c` | Sorgente reale (corretto Fase 2) | `7dd603a454ca908881cb2aae77d19b4f99918ff361a2c99473be1897326c2dba` |
+| `MAGJRN_v0.2_consegna.zip` | Consegna originale (immutata) | `f98b890378681bab457e3e7222366e783212547efed8f24ad728895cf476e437` |
+
+### 2.2 Stub sintetici separati (`tests/stubs/` — NON di produzione)
+
+| File | Tipo | SHA-256 |
+|---|---|---|
+| `tests/stubs/MAGDEF.cpy` | Stub sintetico | `83962e6e4876a817cb0b6b5462678a0f4a720690d2e9082ad4f85356e022eef0` |
+| `tests/stubs/MAGJRNIF.cpy` | Stub sintetico | `2d0014e5e2a8ec25e88c718dcdbdddc809c6295c9edd0ddc6acab5884a19678d` |
+| `tests/stubs/MAGTIME.cob` | Stub sintetico | `9aaf33cdb2d3c88e1c878bf67eb84dd7514e02b60bdd7ebaefc0dcc0ae856bf2` |
+| `tests/stubs/MAGCHK.cob` | Stub sintetico | `8de67c82a9d46cfdaff3c617a40c10fba2d6b50f3bb411f6c997ee6e3c56b7bb` |
+
+---
+
+## 3. Risultati delle compilazioni
+
+### 3.1 Compilazione su sorgenti reali (ZERO stub)
+
+| Target | Comando | Esito | Note |
+|---|---|---|---|
+| `src/mag_posix.c` (x86-64 prod) | `gcc -std=c11 -O2 -Wall -Wextra -Werror -pthread -fPIC -c src/mag_posix.c` | **PASS** | 0 warning, 100% reale |
+| `src/mag_posix.c` (x86-64 test) | `gcc -std=c11 -O0 -g -Wall -Wextra -Werror -DMAG_POSIX_TEST_HOOKS -c src/mag_posix.c` | **PASS** | 0 warning, 100% reale |
+| `src/mag_posix.c` (ARM64 prod) | `aarch64-linux-gnu-gcc -std=c11 -O2 -Wall -Wextra -Werror -pthread -fPIC -c src/mag_posix.c` | **PASS** | 0 warning, 100% reale |
+| `src/mag_posix.c` (ARM64 test) | `aarch64-linux-gnu-gcc -std=c11 -O0 -g -Wall -Wextra -Werror -DMAG_POSIX_TEST_HOOKS -c src/mag_posix.c` | **PASS** | 0 warning, 100% reale |
+| `src/MAGJRN.cob` solo produzione (`-I copy`) | `cobc -c -free -I copy -Wall -O2 src/MAGJRN.cob` | **BLOCCATA (atteso)** | Fallisce per assenza di `copy/MAGDEF.cpy` — conferma che `tests/stubs/` non entra nella build di produzione |
+
+### 3.2 Compilazione COBOL con stub sintetici (`-I tests/stubs`)
+
+| Target | Comando | Esito | Note |
+|---|---|---|---|
+| `src/MAGJRN.cob` (prod, con stub) | `cobc -c -free -I tests/stubs -Wall -O2 src/MAGJRN.cob` | **PASS (con stub)** | 0 warning COBOL; non sostituisce la build con i 4 moduli reali |
+| `src/MAGJRN.cob` (`-DTEST-HOOKS -fec=data`, con stub) | `cobc -c -free -I tests/stubs -Wall -g -fec=data -DTEST-HOOKS src/MAGJRN.cob` | **PASS (con stub)** | 0 warning COBOL; non sostituisce la build con i 4 moduli reali |
+
+---
+
+## 4. Risultati dei test
+
+### 4.1 Test eseguiti su sorgenti REALI (zero stub)
+
+| Suite | Esito | Dettaglio |
+|---|---|---|
+| C/POSIX (`tests/test_mag_posix.c` su `src/mag_posix.c`) | **56/56 PASS** | SHA-256 NIST, `F_OFD_SETLK` multi-thread/multi-processo/`SIGKILL`, 16 slot, symlink/hardlink, `MAG_FSYNC_FILE` (`AUD-10`), `MAG_RENAME_NOREPLACE` idempotenza e cross-dir (`AUD-03`/`AUD-06`), `MAG_COMPARE_FILES` |
+| Verifica `strace` (`src/mag_posix.c`) | **4/4 PASS** | Confermate `F_OFD_SETLK`, `O_RDWR\|O_NOFOLLOW\|O_CLOEXEC`, `renameat2(RENAME_NOREPLACE)`, fallback cross-dir `link/unlink` |
+| `T-SHA-03/04` (`src/mag_posix.c` vs `sha256sum`) | **11/11 PASS** | Dimensioni `0, 1, 55, 56, 63, 64, 65, 4095, 4096, 4097, 855000` byte |
+
+### 4.2 Test eseguiti su `src/MAGJRN.cob` reale collegato a STUB SINTETICI (`tests/stubs/`)
+
+> Questi test verificano la logica interna di `src/MAGJRN.cob` e le correzioni `AUD-01..AUD-12`, ma **NON certificano** l'integrazione con i 4 moduli approvati reali.
+
+| Suite | Esito | Dettaglio |
+|---|---|---|
+| `T-REG-04` (`tests/test_reg04.cob`, `-fec=data`) | **PASS (con stub)** | `CASE1=01`, `CASE2=01`, 0 crash |
+| `tests/run_regression.py` (`T-REG-*`, `AUD-01..05`, `AUD-07..09`, `T-FI-*`, `T-CONC`) | **51/51 PASS (con stub)** | Tutti i test di recupero, backup atomico (`B03..B05`), `PARSE-ONE-BLOCK`, `SCAN-ALT`, rollback (`R01..R04`) e concorrenza (4 processi x 25 append = 101 record) superati |
+
+### 4.3 Test NON eseguibili in questo ambiente
+
+1. **Compilazione, link ed esecuzione con i 4 componenti approvati reali** (`MAGDEF.cpy` v0.2, `MAGJRNIF.cpy` v0.1, `MAGTIME.cob` v0.1, `MAGCHK.cob` v0.1): bloccati per assenza dei file autentici.
+2. **Verifica reale dei checksum `MAGCHK.cob` v0.1** (inclusi vettori `G6`=`3471530898` e `R7`=`0642283110` di `MAGJRN_TESTS.md`) e del parsing fusi orari in `MAGTIME.cob` v0.1.
+3. **Esecuzione nativa ARM64** (`T-POS-05` runtime ARM64, `T-PERF` ARM64): host x86-64 senza `qemu-aarch64` o hardware ARM64.
+
+---
+
+## 5. Incompatibilità rilevate
+
+Nessuna incompatibilità accertabile allo stato attuale per assenza dei 4 sorgenti approvati. Eventuali divergenze di nomi campi, clausole `PIC`/`USAGE`, parametri `CALL "MAGTIME"` / `CALL "MAGCHK"` o algoritmo di checksum potranno essere verificate solo dopo la consegna dei 4 file originali.
+
+---
+
+## 6. Cosa manca per completare la validazione finale
+
+1. Fornire o caricare nel repository i quattro file originali approvati (immutati):
+   - `copy/MAGDEF.cpy` (v0.2)
+   - `copy/MAGJRNIF.cpy` (v0.1)
+   - `src/MAGTIME.cob` (v0.1)
+   - `src/MAGCHK.cob` (v0.1)
+2. Rieseguire `./scripts/run_tests.sh` verificando il banner `[BUILD] Moduli approvati reali rilevati in copy/ e src/` (esclusione totale di `tests/stubs/`).
+3. Verificare i vettori di checksum `G6`/`R7` contro il vero `src/MAGCHK.cob` e le conversioni timezone contro il vero `src/MAGTIME.cob`.
+4. Eseguire la verifica runtime su target Linux ARM64 prima dell'eventuale merge in `main`.
+
+---
+
+## 7. Commit Git sul branch `fix/MAGJRN-v0.2-audit`
+
+- `7a8a369` — `chore: import MAGJRN v0.2 baseline delivery and Phase 1 audit report`
+- `c10af3f` — `fix(posix): resolve AUD-03, AUD-06, AUD-10 in mag_posix.c`
+- `c540652` — `fix(cobol): resolve AUD-01, AUD-02, AUD-04, AUD-05 and related audit findings in MAGJRN.cob`
+- `d6fe747` — `test: add automated C/POSIX, COBOL, fault-injection, and build/regression scripts`
+- `a06b6d1` — `docs: update SPEC/CHANGELOG/BUILD and add MAGJRN_FIX_REPORT.md`
+- *(commit corrente)* — `docs: add Phase 3 MAGJRN_FINAL_VALIDATION.md (blocked on missing approved components)`
