@@ -1,0 +1,3828 @@
+>>SOURCE FORMAT IS FREE
+*> ============================================================
+*> MAGJRN - Giornale movimenti: lettura, scrittura, verifica,
+*> recupero transazionale (v0.2). GnuCOBOL, formato libero.
+*>
+*> Chiamata: CALL "MAGJRN" USING JRQ-BLOCK JRS-BLOCK
+*> (copy/MAGJRNIF.cpy v0.1). Dettagli in docs/MAGJRN_SPEC.md.
+*>
+*> Dipendenze di collegamento:
+*>   - copy/MAGDEF.cpy (v0.2, invariato)
+*>   - copy/MAGJRNIF.cpy (v0.1, invariato)
+*>   - src/MAGTIME.cob (v0.1, invariato)
+*>   - src/MAGCHK.cob (v0.1, invariato)
+*>   - src/mag_posix.c (v0.2, primitive POSIX + F_OFD_SETLK)
+*>
+*> Funzioni (JRQ-FUNC):
+*>   V verifica movimenti.dat e controllo OPID con soglie.dat
+*>   S verifica movimenti.dat e restituisce le giacenze
+*>   H pagina di storico (JRQ-FROM-SEQ, JRQ-COUNT, max 20)
+*>   A aggiunge un movimento (I, C, U, R)
+*>   Q cerca un OPID in movimenti.dat
+*>   R recupera un record incompleto in coda (transazionale)
+*>   K acquisisce il lock comune (F_OFD_SETLK) e lo mantiene
+*>   U rilascia il lock acquisito con K
+*>
+*> Build di test con ganci di fault injection:
+*>   compilare con -DTEST-HOOKS (assenti in produzione).
+*> Implementazione candidata v0.2: NON compilata ne' eseguita
+*> in ambiente di generazione.
+*> ============================================================
+IDENTIFICATION DIVISION.
+PROGRAM-ID. MAGJRN.
+
+ENVIRONMENT DIVISION.
+INPUT-OUTPUT SECTION.
+FILE-CONTROL.
+    SELECT JRN-FILE ASSIGN TO WS-JRN-PATH
+        ORGANIZATION IS SEQUENTIAL
+        ACCESS MODE IS SEQUENTIAL
+        FILE STATUS IS WS-FS-JRN.
+    SELECT APP-FILE ASSIGN TO WS-APP-PATH
+        ORGANIZATION IS SEQUENTIAL
+        ACCESS MODE IS SEQUENTIAL
+        FILE STATUS IS WS-FS-APP.
+    SELECT THR-FILE ASSIGN TO WS-THR-PATH
+        ORGANIZATION IS SEQUENTIAL
+        ACCESS MODE IS SEQUENTIAL
+        FILE STATUS IS WS-FS-THR.
+    SELECT RDB-FILE ASSIGN TO WS-RDB-PATH
+        ORGANIZATION IS SEQUENTIAL
+        ACCESS MODE IS SEQUENTIAL
+        FILE STATUS IS WS-FS-RDB.
+    SELECT WRB-FILE ASSIGN TO WS-WRB-PATH
+        ORGANIZATION IS SEQUENTIAL
+        ACCESS MODE IS SEQUENTIAL
+        FILE STATUS IS WS-FS-WRB.
+
+DATA DIVISION.
+FILE SECTION.
+FD  JRN-FILE.
+01  JB-REC              PIC X(1).
+FD  APP-FILE.
+01  AP-REC              PIC X(171).
+FD  THR-FILE.
+01  TB-REC              PIC X(1).
+FD  RDB-FILE.
+01  RB-REC              PIC X(1).
+FD  WRB-FILE.
+01  WB-REC              PIC X(1).
+
+WORKING-STORAGE SECTION.
+COPY "MAGDEF.cpy".
+
+*> ---- esito corrente ----
+01  WS-RC               PIC 9(2).
+01  WS-DIAG             PIC X(80).
+01  WS-RESULT           PIC X(24).
+01  WS-FAIL-RC          PIC 9(2).
+01  WS-DIAG-TXT         PIC X(40).
+01  WS-ORIG-DIAG        PIC X(60).
+01  WS-NUM9             PIC 9(9).
+01  WS-NUM12            PIC 9(12).
+01  WS-NUM3             PIC 9(3).
+01  WS-ERR-DISP         PIC -9(9).
+
+*> ---- percorsi e stati dei file ----
+01  WS-PLEN             PIC 9(3).
+01  WS-DIR-BUF          PIC X(201).
+01  WS-DIR-SYNC         PIC X(256).
+01  WS-DIR-SLEN         PIC S9(9) COMP-5.
+01  WS-NAME-IN          PIC X(32).
+01  WS-PATH-OUT         PIC X(256).
+01  WS-JRN-PATH         PIC X(256).
+01  WS-APP-PATH         PIC X(256).
+01  WS-THR-PATH         PIC X(256).
+01  WS-LCK-PATH         PIC X(256).
+01  WS-ORF-PATH         PIC X(256).
+01  WS-ORT-PATH         PIC X(256).
+01  WS-NEW-PATH         PIC X(256).
+01  WS-BAK-PATH         PIC X(256).
+01  WS-RBK-PATH         PIC X(256).
+01  WS-TX-PATH          PIC X(256).
+01  WS-TXT-PATH         PIC X(256).
+01  WS-RDB-PATH         PIC X(256).
+01  WS-WRB-PATH         PIC X(256).
+01  WS-SAVE-PATH        PIC X(256).
+01  WS-ALT-PATH         PIC X(256).
+01  WS-ARC-SRC          PIC X(256).
+01  WS-ARC-PATH         PIC X(256).
+01  WS-FS-JRN           PIC X(2).
+01  WS-FS-APP           PIC X(2).
+01  WS-FS-THR           PIC X(2).
+01  WS-FS-RDB           PIC X(2).
+01  WS-FS-WRB           PIC X(2).
+01  WS-APP-CREATED      PIC X(1).
+
+*> ---- interfaccia POSIX (src/mag_posix.c) ----
+01  WS-P-PATH-A         PIC X(256).
+01  WS-P-LEN-A          PIC S9(9) COMP-5.
+01  WS-P-PATH-B         PIC X(256).
+01  WS-P-LEN-B          PIC S9(9) COMP-5.
+01  WS-P-FD             PIC S9(9) COMP-5.
+01  WS-P-RC             PIC S9(9) COMP-5.
+01  WS-P-ERRNO          PIC S9(9) COMP-5.
+01  WS-P-STATE          PIC S9(9) COMP-5.
+01  WS-P-SAME           PIC S9(9) COMP-5.
+01  WS-P-EQ             PIC S9(9) COMP-5.
+01  WS-P-EXPLEN         PIC S9(18) COMP-5.
+01  WS-P-HEX            PIC X(64).
+
+*> ---- lock persistente tra chiamate (stesso processo) ----
+01  WS-LOCK-HELD        PIC X(1) VALUE "N".
+01  WS-LOCK-LOCAL       PIC X(1) VALUE "N".
+01  WS-LOCK-FD          PIC S9(9) COMP-5 VALUE -1.
+
+*> ---- stato di scansione ----
+01  WS-FILL             PIC 9(3).
+01  WS-LIM              PIC 9(3).
+01  WS-P                PIC 9(3).
+01  WS-BAD-POS          PIC 9(3).
+01  WS-CH               PIC X(1).
+01  WS-CLASS-OK         PIC X(1).
+01  WS-OPID-OK          PIC X(1).
+01  WS-MODE             PIC X(1).
+01  WS-EOF              PIC X(1).
+01  WS-UNIT             PIC X(171).
+01  WS-NREC             PIC 9(9).
+01  WS-NTHR             PIC 9(9).
+01  WS-CUR              PIC 9(9).
+01  WS-LAST-CHK         PIC 9(10).
+01  WS-LAST-TS          PIC 9(14).
+01  WS-PREV-CHK         PIC 9(10).
+01  WS-CHK-OUT          PIC 9(10).
+01  WS-CHK-RC           PIC 9(2).
+01  WS-CHK-FUNC         PIC X(1).
+01  WS-TAIL-LEN         PIC 9(3).
+01  WS-TAIL-SEQ         PIC 9(9).
+01  WS-EXP              PIC S9(9).
+01  WS-NEWSTK           PIC S9(12).
+01  WS-MIDX             PIC 9(1).
+01  WS-K                PIC 9(2).
+01  WS-J                PIC 9(9).
+01  WS-I                PIC 9(4).
+01  WS-I2               PIC 9(6).
+01  WS-SEARCH-OPID      PIC X(36).
+01  WS-SEARCH-MAT       PIC X(10).
+01  WS-FOUND-IDX        PIC 9(5).
+01  WS-NOPID            PIC 9(5).
+01  WS-DUP              PIC X(1).
+01  WS-DUP-SEQ          PIC 9(9).
+01  WS-FROM             PIC 9(9).
+01  WS-CNT              PIC 9(2).
+01  WS-JRN-ABSENT       PIC X(1).
+01  WS-REQUIRE-FILE     PIC X(1).
+
+*> ---- data/ora UTC letta dal giornale o soglie ----
+01  WS-TS14             PIC 9(14).
+01  WS-TS14-R REDEFINES WS-TS14.
+    05 WS-T-YYYY        PIC 9(4).
+    05 WS-T-MM          PIC 9(2).
+    05 WS-T-DD          PIC 9(2).
+    05 WS-T-HH          PIC 9(2).
+    05 WS-T-MI          PIC 9(2).
+    05 WS-T-SS          PIC 9(2).
+01  WS-DIM              PIC 9(2).
+01  WS-UTC-OK           PIC X(1).
+
+*> ---- richiesta di scrittura, dopo la validazione ----
+01  WS-REQ-OPID         PIC X(36).
+01  WS-REQ-UTC          PIC 9(14).
+01  WS-REQ-TZ           PIC S9(4) SIGN LEADING SEPARATE.
+01  WS-TIME-RC          PIC 9(2).
+01  WS-REQ-DELTA        PIC S9(9).
+01  WS-REQ-QTY          PIC 9(7).
+01  WS-REQ-MIDX         PIC 9(1).
+
+*> ---- manifest binario fisso (416 byte esatti, no LF) ----
+01  WS-TX-PRESENT       PIC X(1).
+01  WS-TX-BUF           PIC X(416).
+01  TX-REC REDEFINES WS-TX-BUF.
+    05 TX-MAGIC         PIC X(8).
+    05 TX-STATE         PIC X(12).
+    05 TX-REC-N         PIC 9(9).
+    05 TX-REC-CHK       PIC 9(10).
+    05 TX-TAIL-LEN      PIC 9(3).
+    05 TX-FRAG          PIC X(170).
+    05 TX-ORIG-SHA256   PIC X(64).
+    05 TX-VALID-SHA256  PIC X(64).
+    05 TX-BAK-MODE      PIC X(1).
+    05 TX-ORF-DONE      PIC X(1).
+    05 TX-ORF-ROT       PIC 9(3).
+    05 TX-DIAG          PIC X(60).
+    05 TX-CHK           PIC 9(10).
+    05 TX-END           PIC X(1).
+01  WS-TX-CHK-ACC       PIC 9(18) COMP-5.
+01  WS-TX-BYTE-VAL      PIC 9(4)  COMP-5.
+01  WS-TX-CHK-EXP       PIC 9(10).
+01  WS-TX-VALID         PIC X(1).
+01  WS-TX-TMP-BUF       PIC X(416).
+
+*> ---- recupero transazionale, archivi e orfano ----
+01  WS-REC-N            PIC 9(9).
+01  WS-REC-CHK          PIC 9(10).
+01  WS-REC-TAIL         PIC 9(3).
+01  WS-FRAG             PIC X(170).
+01  WS-ORIG-SHA         PIC X(64).
+01  WS-VALID-SHA        PIC X(64).
+01  WS-VALID-BYTES      PIC S9(18) COMP-5.
+01  WS-BLK-MODE         PIC X(1).
+01  WS-EXISTS           PIC X(1).
+01  WS-TRACES           PIC X(1).
+01  WS-ARC-I            PIC 9(4).
+01  WS-ARC-N            PIC 9(3).
+01  WS-ARC-FOUND        PIC X(1).
+01  WS-ARC-NEED         PIC 9(1).
+01  WS-ARC-FREE         PIC 9(2).
+01  WS-ARC-KIND         PIC X(1).
+01  WS-PLEN2            PIC 9(3).
+
+*> ---- buffer orfano (max 32768 byte per singolo file) ----
+01  LIT-HDR-A           PIC X(19) VALUE "#ORFANO SEQ-ATTESO=".
+01  LIT-HDR-B           PIC X(8)  VALUE " OFFSET=".
+01  LIT-HDR-C           PIC X(5)  VALUE " LEN=".
+01  LIT-QUA-A           PIC X(14) VALUE "#PARZIALE LEN=".
+01  LIT-END             PIC X(5)  VALUE "#FINE".
+01  WS-TRL.
+    05 FILLER           PIC X(1)  VALUE X"0A".
+    05 FILLER           PIC X(5)  VALUE "#FINE".
+    05 FILLER           PIC X(1)  VALUE X"0A".
+01  WS-NEWBLK           PIC X(256).
+01  WS-NB-LEN           PIC 9(4).
+01  WS-PTR              PIC 9(4).
+01  WS-QHDR             PIC X(24).
+01  WS-IOBUF            PIC X(32768).
+01  WS-IOLEN            PIC 9(6).
+01  WS-IO-OVF           PIC X(1).
+01  WS-OBUF-OLD         PIC X(32768).
+01  WS-OLD-LEN          PIC 9(6).
+01  WS-OBUF-NEW         PIC X(32768).
+01  WS-NEW-LEN          PIC 9(6).
+01  WS-PBUF             PIC X(32768).
+01  WS-PBLEN            PIC 9(6).
+01  WS-PP               PIC 9(6).
+01  WS-VALID-LEN        PIC 9(6).
+01  WS-REMAIN-LEN       PIC 9(6).
+01  WS-PARSE-KIND       PIC X(1).
+01  WS-HAVE-BLOCK       PIC X(1).
+01  WS-O-VALID          PIC 9(6).
+01  WS-O-REMAIN         PIC 9(6).
+01  WS-O-KIND           PIC X(1).
+01  WS-O-HAVE           PIC X(1).
+01  WS-ORF-ROTATE       PIC X(1).
+01  WS-ORF-CHANGED      PIC X(1).
+01  WS-NEED             PIC 9(6).
+01  WS-AVAIL            PIC 9(6).
+01  WS-BTYPE            PIC X(1).
+01  WS-HDR-LEN          PIC 9(2).
+01  WS-Q                PIC 9(6).
+01  WS-IDX              PIC 9(6).
+01  WS-LEN3             PIC 9(3).
+01  WS-LEN9             PIC 9(9).
+01  WS-DLEN             PIC 9(6).
+01  WS-DSTART           PIC 9(6).
+01  WS-TSTART           PIC 9(6).
+01  WS-BEND             PIC 9(6).
+
+>>IF TEST-HOOKS IS DEFINED
+01  WS-HK-ENV           PIC X(16).
+01  WS-HK-TAG           PIC X(16).
+>>END-IF
+
+*> ---- giornale in memoria (solo record gia' verificati) ----
+01  JT-TABLE.
+    05 JT-REC           PIC X(170) OCCURS 5000 TIMES.
+    05 JT-MAT           PIC 9(1)   OCCURS 5000 TIMES.
+
+*> ---- OPID globali: movimenti (M) e soglie (T), minuscoli ----
+01  OT-TABLE.
+    05 OT-OPID          PIC X(36)  OCCURS 6000 TIMES.
+    05 OT-SRC           PIC X(1)   OCCURS 6000 TIMES.
+    05 OT-SEQ           PIC 9(9)   OCCURS 6000 TIMES.
+
+LINKAGE SECTION.
+COPY "MAGJRNIF.cpy".
+
+PROCEDURE DIVISION USING JRQ-BLOCK JRS-BLOCK.
+
+*> ============================================================
+*> PROGRAMMA PRINCIPALE
+*> ============================================================
+MAIN-PARA.
+    INITIALIZE JRS-BLOCK
+    MOVE "N" TO JRS-FOUND
+    MOVE RC-OK TO WS-RC
+    MOVE RC-OK TO WS-FAIL-RC
+    MOVE SPACES TO WS-DIAG
+    MOVE SPACES TO WS-DIAG-TXT
+    MOVE SPACES TO WS-ORIG-DIAG
+    MOVE SPACES TO WS-RESULT
+    MOVE 0 TO WS-NUM9
+    MOVE "N" TO WS-LOCK-LOCAL
+    MOVE "N" TO WS-DUP
+    MOVE "N" TO WS-JRN-ABSENT
+    MOVE "N" TO WS-REQUIRE-FILE
+    MOVE "N" TO WS-TX-PRESENT
+    MOVE 0 TO WS-NREC
+    MOVE 0 TO WS-TAIL-LEN
+    MOVE 0 TO WS-LAST-CHK
+    MOVE 0 TO WS-LAST-TS
+    PERFORM RESET-STOCK
+    PERFORM BUILD-PATHS
+    IF WS-RC NOT = RC-OK
+       PERFORM FINISH
+       GOBACK
+    END-IF
+    EVALUATE JRQ-FUNC
+       WHEN "K"
+          PERFORM ACQUIRE-LOCK
+          MOVE "N" TO WS-LOCK-LOCAL
+          IF WS-RC = RC-OK
+             MOVE "LOCK_ACQUISITO" TO WS-RESULT
+          END-IF
+       WHEN "U"
+          PERFORM DO-UNLOCK
+       WHEN "V"
+       WHEN "S"
+       WHEN "H"
+       WHEN "A"
+       WHEN "Q"
+       WHEN "R"
+          PERFORM ACQUIRE-LOCK
+          IF WS-RC = RC-OK
+             PERFORM RUN-FUNCTION
+             IF WS-LOCK-LOCAL = "S"
+                PERFORM RELEASE-LOCK
+             END-IF
+          END-IF
+       WHEN OTHER
+          MOVE RC-USAGE TO WS-RC
+          MOVE "FUNZIONE_NON_VALIDA" TO WS-DIAG
+    END-EVALUATE
+    PERFORM FINISH
+    GOBACK.
+
+RUN-FUNCTION.
+    EVALUATE JRQ-FUNC
+       WHEN "V"
+          PERFORM DO-VERIFY
+       WHEN "S"
+          PERFORM DO-STOCK
+       WHEN "H"
+          PERFORM DO-HISTORY
+       WHEN "A"
+          PERFORM DO-APPEND
+       WHEN "Q"
+          PERFORM DO-QUERY
+       WHEN "R"
+          PERFORM DO-RECOVER
+    END-EVALUATE
+    .
+
+DO-UNLOCK.
+    IF WS-LOCK-HELD NOT = "S"
+       MOVE "LOCK_RILASCIATO" TO WS-RESULT
+       EXIT PARAGRAPH
+    END-IF
+    MOVE WS-LCK-PATH TO WS-P-PATH-A
+    PERFORM COMPUTE-PATH-LEN-A
+    CALL "MAG_LOCK_SAME_TARGET" USING BY REFERENCE WS-LOCK-FD
+                                      BY REFERENCE WS-P-PATH-A
+                                      BY REFERENCE WS-P-LEN-A
+                                      BY REFERENCE WS-P-SAME
+                                      BY REFERENCE WS-P-RC
+                                      BY REFERENCE WS-P-ERRNO
+    IF WS-P-RC NOT = 0
+       MOVE RC-IO-ERROR TO WS-FAIL-RC
+       MOVE "UNLOCK_VERIFICA" TO WS-DIAG-TXT
+       MOVE 0 TO WS-CUR
+       PERFORM FAIL-POSIX
+       EXIT PARAGRAPH
+    END-IF
+    IF WS-P-SAME NOT = 1
+       MOVE RC-LOCKED TO WS-FAIL-RC
+       MOVE "UNLOCK_ALTRA_DIRECTORY" TO WS-DIAG-TXT
+       MOVE 0 TO WS-NUM9
+       PERFORM FAIL-WITH
+       EXIT PARAGRAPH
+    END-IF
+    PERFORM RELEASE-LOCK
+    IF WS-RC = RC-OK
+       MOVE "LOCK_RILASCIATO" TO WS-RESULT
+    END-IF
+    .
+
+FINISH.
+    MOVE WS-RC TO JRS-RC
+    MOVE WS-DIAG TO JRS-DIAG
+    IF WS-RESULT = SPACES
+       IF WS-RC = RC-OK
+          MOVE "OK" TO WS-RESULT
+       ELSE
+          MOVE "ERRORE" TO WS-RESULT
+       END-IF
+    END-IF
+    MOVE WS-RESULT TO JRS-RESULT
+    .
+
+*> ============================================================
+*> FUNZIONI OPERATIVE (V, S, H, Q, A)
+*> ============================================================
+DO-VERIFY.
+    PERFORM MANIFEST-LOAD
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    IF WS-TX-PRESENT = "S"
+       MOVE RC-JOURNAL-PARTIAL TO WS-FAIL-RC
+       MOVE "RECUPERO_IN_CORSO" TO WS-DIAG-TXT
+       MOVE 0 TO WS-NUM9
+       PERFORM FAIL-WITH
+       EXIT PARAGRAPH
+    END-IF
+    PERFORM SCAN-JOURNAL
+    IF WS-RC = RC-OK OR WS-RC = RC-JOURNAL-PARTIAL
+       PERFORM FILL-STATE
+    END-IF
+    IF WS-RC = RC-OK
+       PERFORM SCAN-THRESHOLDS
+       IF WS-RC = RC-OK
+          MOVE "VERIFICATO" TO WS-RESULT
+       ELSE
+          IF WS-RC = RC-JOURNAL-PARTIAL
+             PERFORM FILL-STATE
+          END-IF
+       END-IF
+    END-IF
+    .
+
+DO-STOCK.
+    PERFORM MANIFEST-LOAD
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    PERFORM SCAN-JOURNAL
+    IF WS-RC = RC-OK OR WS-RC = RC-JOURNAL-PARTIAL
+       PERFORM FILL-STATE
+    END-IF
+    IF WS-TX-PRESENT = "S"
+       IF WS-RC = RC-OK OR WS-RC = RC-JOURNAL-PARTIAL
+          MOVE RC-JOURNAL-PARTIAL TO WS-FAIL-RC
+          MOVE "RECUPERO_IN_CORSO" TO WS-DIAG-TXT
+          MOVE 0 TO WS-NUM9
+          PERFORM FAIL-WITH
+       END-IF
+    END-IF
+    .
+
+DO-HISTORY.
+    IF JRQ-FROM-SEQ NOT NUMERIC
+       MOVE RC-USAGE TO WS-FAIL-RC
+       MOVE "FROM_SEQ_NON_NUMERICO" TO WS-DIAG-TXT
+       MOVE 0 TO WS-NUM9
+       PERFORM FAIL-WITH
+       EXIT PARAGRAPH
+    END-IF
+    IF JRQ-COUNT NOT NUMERIC
+       MOVE RC-USAGE TO WS-FAIL-RC
+       MOVE "COUNT_NON_NUMERICO" TO WS-DIAG-TXT
+       MOVE 0 TO WS-NUM9
+       PERFORM FAIL-WITH
+       EXIT PARAGRAPH
+    END-IF
+    PERFORM MANIFEST-LOAD
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    PERFORM SCAN-JOURNAL
+    IF WS-RC = RC-OK OR WS-RC = RC-JOURNAL-PARTIAL
+       PERFORM FILL-STATE
+       MOVE JRQ-FROM-SEQ TO WS-FROM
+       IF WS-FROM = 0
+          MOVE 1 TO WS-FROM
+       END-IF
+       MOVE JRQ-COUNT TO WS-CNT
+       IF WS-CNT = 0 OR WS-CNT > 20
+          MOVE 20 TO WS-CNT
+       END-IF
+       MOVE 0 TO WS-I
+       PERFORM VARYING WS-J FROM WS-FROM BY 1
+               UNTIL WS-J > WS-NREC OR WS-I >= WS-CNT
+          ADD 1 TO WS-I
+          MOVE JT-REC(WS-J) TO JRS-PAGE(WS-I)
+       END-PERFORM
+       MOVE WS-I TO JRS-PAGE-N
+    END-IF
+    IF WS-TX-PRESENT = "S"
+       IF WS-RC = RC-OK OR WS-RC = RC-JOURNAL-PARTIAL
+          MOVE RC-JOURNAL-PARTIAL TO WS-FAIL-RC
+          MOVE "RECUPERO_IN_CORSO" TO WS-DIAG-TXT
+          MOVE 0 TO WS-NUM9
+          PERFORM FAIL-WITH
+       END-IF
+    END-IF
+    .
+
+DO-QUERY.
+    MOVE JRQ-OPID TO WS-SEARCH-OPID
+    PERFORM CHECK-OPID-FORMAT
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    PERFORM MANIFEST-LOAD
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    PERFORM SCAN-JOURNAL
+    IF WS-RC = RC-OK OR WS-RC = RC-JOURNAL-PARTIAL
+       PERFORM FILL-STATE
+       MOVE FUNCTION LOWER-CASE(JRQ-OPID) TO WS-SEARCH-OPID
+       PERFORM FIND-OPID
+       IF WS-FOUND-IDX > 0
+          MOVE "S" TO JRS-FOUND
+          MOVE OT-SEQ(WS-FOUND-IDX) TO JRS-SEQ
+       END-IF
+    END-IF
+    IF WS-TX-PRESENT = "S"
+       IF WS-RC = RC-OK OR WS-RC = RC-JOURNAL-PARTIAL
+          MOVE RC-JOURNAL-PARTIAL TO WS-FAIL-RC
+          MOVE "RECUPERO_IN_CORSO" TO WS-DIAG-TXT
+          MOVE 0 TO WS-NUM9
+          PERFORM FAIL-WITH
+       END-IF
+    END-IF
+    .
+
+DO-APPEND.
+    PERFORM MANIFEST-LOAD
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    IF WS-TX-PRESENT = "S"
+       MOVE RC-JOURNAL-PARTIAL TO WS-FAIL-RC
+       MOVE "RECUPERO_IN_CORSO" TO WS-DIAG-TXT
+       MOVE 0 TO WS-NUM9
+       PERFORM FAIL-WITH
+       EXIT PARAGRAPH
+    END-IF
+    PERFORM VALIDATE-REQUEST
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    PERFORM SCAN-JOURNAL
+    IF WS-RC NOT = RC-OK
+       IF WS-RC = RC-JOURNAL-PARTIAL
+          PERFORM FILL-STATE
+       END-IF
+       EXIT PARAGRAPH
+    END-IF
+    PERFORM SCAN-THRESHOLDS
+    IF WS-RC NOT = RC-OK
+       IF WS-RC = RC-JOURNAL-PARTIAL
+          PERFORM FILL-STATE
+       END-IF
+       EXIT PARAGRAPH
+    END-IF
+    PERFORM CHECK-DUPLICATE-OPID
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    IF WS-DUP = "S"
+       PERFORM FILL-STATE
+       MOVE WS-DUP-SEQ TO JRS-SEQ
+       EXIT PARAGRAPH
+    END-IF
+    PERFORM CHECK-BUSINESS-RULES
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    PERFORM BUILD-AND-WRITE
+    .
+
+*> ============================================================
+*> VALIDAZIONE DELLA RICHIESTA DI SCRITTURA
+*> ============================================================
+VALIDATE-REQUEST.
+    MOVE RC-OK TO WS-RC
+    IF JRQ-TYPE NOT = "I" AND JRQ-TYPE NOT = "C"
+       AND JRQ-TYPE NOT = "U" AND JRQ-TYPE NOT = "R"
+       MOVE RC-USAGE TO WS-FAIL-RC
+       MOVE "TIPO_NON_VALIDO" TO WS-DIAG-TXT
+       MOVE 0 TO WS-NUM9
+       PERFORM FAIL-WITH
+       EXIT PARAGRAPH
+    END-IF
+    MOVE JRQ-OPID TO WS-SEARCH-OPID
+    PERFORM CHECK-OPID-FORMAT
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    MOVE FUNCTION LOWER-CASE(JRQ-OPID) TO WS-REQ-OPID
+    MOVE JRQ-MAT TO WS-SEARCH-MAT
+    PERFORM FIND-MATERIAL
+    IF WS-MIDX = 0
+       MOVE RC-MAT-UNKNOWN TO WS-FAIL-RC
+       MOVE "MATERIALE_SCONOSCIUTO" TO WS-DIAG-TXT
+       MOVE 0 TO WS-NUM9
+       PERFORM FAIL-WITH
+       EXIT PARAGRAPH
+    END-IF
+    MOVE WS-MIDX TO WS-REQ-MIDX
+    IF JRQ-QTY NOT NUMERIC
+       MOVE RC-QTY-INVALID TO WS-FAIL-RC
+       MOVE "QUANTITA_NON_NUMERICA" TO WS-DIAG-TXT
+       MOVE 0 TO WS-NUM9
+       PERFORM FAIL-WITH
+       EXIT PARAGRAPH
+    END-IF
+    IF JRQ-REF-SEQ NOT NUMERIC
+       MOVE RC-USAGE TO WS-FAIL-RC
+       MOVE "RIFERIMENTO_NON_NUMERICO" TO WS-DIAG-TXT
+       MOVE 0 TO WS-NUM9
+       PERFORM FAIL-WITH
+       EXIT PARAGRAPH
+    END-IF
+    IF JRQ-TYPE NOT = "R" AND JRQ-REF-SEQ NOT = 0
+       MOVE RC-USAGE TO WS-FAIL-RC
+       MOVE "RIFERIMENTO_SOLO_PER_R" TO WS-DIAG-TXT
+       MOVE 0 TO WS-NUM9
+       PERFORM FAIL-WITH
+       EXIT PARAGRAPH
+    END-IF
+    PERFORM CHECK-REASON-CHARS
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    CALL "MAGTIME" USING JRQ-TS-ISO WS-REQ-UTC WS-REQ-TZ
+                         WS-TIME-RC
+    IF WS-TIME-RC NOT = RC-OK
+       MOVE RC-TS-INVALID TO WS-FAIL-RC
+       MOVE "TIMESTAMP_NON_VALIDO" TO WS-DIAG-TXT
+       MOVE 0 TO WS-NUM9
+       PERFORM FAIL-WITH
+       EXIT PARAGRAPH
+    END-IF
+    EVALUATE JRQ-TYPE
+       WHEN "I"
+          IF JRQ-QTY < 0
+             MOVE RC-QTY-INVALID TO WS-FAIL-RC
+             MOVE "QUANTITA_NEGATIVA" TO WS-DIAG-TXT
+             MOVE 0 TO WS-NUM9
+             PERFORM FAIL-WITH
+             EXIT PARAGRAPH
+          END-IF
+          MOVE JRQ-QTY TO WS-REQ-DELTA
+       WHEN "C"
+          IF JRQ-QTY <= 0
+             MOVE RC-QTY-INVALID TO WS-FAIL-RC
+             MOVE "QUANTITA_NON_POSITIVA" TO WS-DIAG-TXT
+             MOVE 0 TO WS-NUM9
+             PERFORM FAIL-WITH
+             EXIT PARAGRAPH
+          END-IF
+          MOVE JRQ-QTY TO WS-REQ-DELTA
+       WHEN "U"
+          IF JRQ-QTY <= 0
+             MOVE RC-QTY-INVALID TO WS-FAIL-RC
+             MOVE "QUANTITA_NON_POSITIVA" TO WS-DIAG-TXT
+             MOVE 0 TO WS-NUM9
+             PERFORM FAIL-WITH
+             EXIT PARAGRAPH
+          END-IF
+          COMPUTE WS-REQ-DELTA = 0 - JRQ-QTY
+       WHEN "R"
+          IF JRQ-QTY = 0
+             MOVE RC-ADJ-INVALID TO WS-FAIL-RC
+             MOVE "DELTA_NULLO" TO WS-DIAG-TXT
+             MOVE 0 TO WS-NUM9
+             PERFORM FAIL-WITH
+             EXIT PARAGRAPH
+          END-IF
+          IF JRQ-REASON = SPACES
+             MOVE RC-ADJ-INVALID TO WS-FAIL-RC
+             MOVE "MOTIVO_OBBLIGATORIO" TO WS-DIAG-TXT
+             MOVE 0 TO WS-NUM9
+             PERFORM FAIL-WITH
+             EXIT PARAGRAPH
+          END-IF
+          MOVE JRQ-QTY TO WS-REQ-DELTA
+    END-EVALUATE
+    COMPUTE WS-REQ-QTY = FUNCTION ABS(WS-REQ-DELTA)
+    .
+
+*> OPID: UUID testuale, 36 caratteri, trattini in 9, 14, 19, 24.
+*> Usa flag locale WS-OPID-OK (fix DEF-01).
+CHECK-OPID-FORMAT.
+    MOVE RC-OK TO WS-RC
+    MOVE "S" TO WS-OPID-OK
+    PERFORM VARYING WS-P FROM 1 BY 1
+            UNTIL WS-P > 36 OR WS-OPID-OK = "N"
+       MOVE WS-SEARCH-OPID(WS-P:1) TO WS-CH
+       IF WS-P = 9 OR WS-P = 14 OR WS-P = 19 OR WS-P = 24
+          IF WS-CH NOT = "-"
+             MOVE "N" TO WS-OPID-OK
+          END-IF
+       ELSE
+          IF NOT ((WS-CH >= "0" AND WS-CH <= "9")
+                  OR (WS-CH >= "A" AND WS-CH <= "F")
+                  OR (WS-CH >= "a" AND WS-CH <= "f"))
+             MOVE "N" TO WS-OPID-OK
+          END-IF
+       END-IF
+       IF WS-OPID-OK = "N"
+          MOVE RC-OPID-INVALID TO WS-FAIL-RC
+          MOVE "OPID_NON_VALIDO" TO WS-DIAG-TXT
+          MOVE WS-P TO WS-NUM9
+          PERFORM FAIL-WITH
+       END-IF
+    END-PERFORM
+    .
+
+CHECK-REASON-CHARS.
+    MOVE RC-OK TO WS-RC
+    PERFORM VARYING WS-P FROM 1 BY 1
+            UNTIL WS-P > 60 OR WS-RC NOT = RC-OK
+       MOVE JRQ-REASON(WS-P:1) TO WS-CH
+       IF WS-CH < " " OR WS-CH > "~"
+          IF JRQ-TYPE = "R"
+             MOVE RC-ADJ-INVALID TO WS-FAIL-RC
+          ELSE
+             MOVE RC-USAGE TO WS-FAIL-RC
+          END-IF
+          MOVE "MOTIVO_CARATTERE_NON_AMMESSO" TO WS-DIAG-TXT
+          MOVE WS-P TO WS-NUM9
+          PERFORM FAIL-WITH
+       END-IF
+    END-PERFORM
+    .
+
+*> ============================================================
+*> OPID GLOBALE (CASE-INSENSITIVE) E REGOLE DI BUSINESS
+*> ============================================================
+CHECK-DUPLICATE-OPID.
+    MOVE "N" TO WS-DUP
+    MOVE WS-REQ-OPID TO WS-SEARCH-OPID
+    PERFORM FIND-OPID
+    IF WS-FOUND-IDX = 0
+       EXIT PARAGRAPH
+    END-IF
+    IF OT-SRC(WS-FOUND-IDX) = "T"
+       MOVE RC-OPID-CONFLICT TO WS-FAIL-RC
+       MOVE "OPID_GIA_USATO_IN_SOGLIE" TO WS-DIAG-TXT
+       MOVE OT-SEQ(WS-FOUND-IDX) TO WS-NUM9
+       PERFORM FAIL-WITH
+       EXIT PARAGRAPH
+    END-IF
+    MOVE OT-SEQ(WS-FOUND-IDX) TO WS-DUP-SEQ
+    MOVE JT-REC(WS-DUP-SEQ) TO MOV-REC
+    IF MOV-TYPE = JRQ-TYPE
+       AND MOV-MAT = JRQ-MAT
+       AND MOV-DELTA = WS-REQ-DELTA
+       AND MOV-REF-SEQ = JRQ-REF-SEQ
+       AND MOV-REASON = JRQ-REASON
+       AND MOV-TS-UTC = WS-REQ-UTC
+       MOVE "S" TO WS-DUP
+       MOVE "DUPLICATO_IDENTICO" TO WS-RESULT
+    ELSE
+       MOVE RC-OPID-CONFLICT TO WS-FAIL-RC
+       MOVE "OPID_CONTENUTO_DIVERSO" TO WS-DIAG-TXT
+       MOVE WS-DUP-SEQ TO WS-NUM9
+       PERFORM FAIL-WITH
+    END-IF
+    .
+
+CHECK-BUSINESS-RULES.
+    MOVE RC-OK TO WS-RC
+    IF WS-NREC >= 5000
+       MOVE RC-IO-ERROR TO WS-FAIL-RC
+       MOVE "CAPACITA_GIORNALE" TO WS-DIAG-TXT
+       MOVE WS-NREC TO WS-NUM9
+       PERFORM FAIL-WITH
+       EXIT PARAGRAPH
+    END-IF
+    IF WS-REQ-UTC < WS-LAST-TS
+       MOVE RC-TS-ORDER TO WS-FAIL-RC
+       MOVE "TIMESTAMP_PRECEDENTE_ULTIMO" TO WS-DIAG-TXT
+       MOVE WS-NREC TO WS-NUM9
+       PERFORM FAIL-WITH
+       EXIT PARAGRAPH
+    END-IF
+    IF JRQ-TYPE = "I"
+       IF STK-INIT-DONE(WS-REQ-MIDX)
+          MOVE RC-INIT-EXISTS TO WS-FAIL-RC
+          MOVE "INVENTARIO_GIA_PRESENTE" TO WS-DIAG-TXT
+          MOVE 0 TO WS-NUM9
+          PERFORM FAIL-WITH
+          EXIT PARAGRAPH
+       END-IF
+    ELSE
+       IF NOT STK-INIT-DONE(WS-REQ-MIDX)
+          MOVE RC-INIT-MISSING TO WS-FAIL-RC
+          MOVE "INVENTARIO_MANCANTE" TO WS-DIAG-TXT
+          MOVE 0 TO WS-NUM9
+          PERFORM FAIL-WITH
+          EXIT PARAGRAPH
+       END-IF
+    END-IF
+    IF JRQ-TYPE = "R" AND JRQ-REF-SEQ NOT = 0
+       IF JRQ-REF-SEQ > WS-NREC
+          MOVE RC-ADJ-REF-NOTFOUND TO WS-FAIL-RC
+          MOVE "RIFERIMENTO_INESISTENTE" TO WS-DIAG-TXT
+          MOVE JRQ-REF-SEQ TO WS-NUM9
+          PERFORM FAIL-WITH
+          EXIT PARAGRAPH
+       END-IF
+       IF JT-MAT(JRQ-REF-SEQ) NOT = WS-REQ-MIDX
+          MOVE RC-ADJ-REF-MATERIAL TO WS-FAIL-RC
+          MOVE "RIFERIMENTO_ALTRO_MATERIALE" TO WS-DIAG-TXT
+          MOVE JRQ-REF-SEQ TO WS-NUM9
+          PERFORM FAIL-WITH
+          EXIT PARAGRAPH
+       END-IF
+    END-IF
+    COMPUTE WS-NEWSTK = STK-ON-HAND(WS-REQ-MIDX) + WS-REQ-DELTA
+    IF WS-NEWSTK < 0
+       MOVE RC-INSUFFICIENT TO WS-FAIL-RC
+       MOVE "GIACENZA_INSUFFICIENTE" TO WS-DIAG-TXT
+       MOVE 0 TO WS-NUM9
+       PERFORM FAIL-WITH
+       EXIT PARAGRAPH
+    END-IF
+    IF WS-NEWSTK > 999999999
+       MOVE RC-QTY-INVALID TO WS-FAIL-RC
+       MOVE "GIACENZA_OLTRE_LIMITE" TO WS-DIAG-TXT
+       MOVE 0 TO WS-NUM9
+       PERFORM FAIL-WITH
+    END-IF
+    .
+
+BUILD-AND-WRITE.
+    INITIALIZE MOV-REC
+    COMPUTE MOV-SEQ = WS-NREC + 1
+    MOVE WS-REQ-OPID TO MOV-OPID
+    MOVE WS-REQ-UTC TO MOV-TS-UTC
+    MOVE WS-REQ-TZ TO MOV-TZ-MIN
+    MOVE JRQ-TYPE TO MOV-TYPE
+    MOVE JRQ-MAT TO MOV-MAT
+    MOVE WS-REQ-QTY TO MOV-QTY
+    MOVE WS-REQ-DELTA TO MOV-DELTA
+    MOVE JRQ-REF-SEQ TO MOV-REF-SEQ
+    MOVE JRQ-REASON TO MOV-REASON
+    MOVE 0 TO MOV-CHK
+    MOVE "#" TO MOV-END
+    MOVE "C" TO WS-CHK-FUNC
+    MOVE WS-LAST-CHK TO WS-PREV-CHK
+    CALL "MAGCHK" USING WS-CHK-FUNC MOV-REC WS-PREV-CHK
+                        WS-CHK-OUT WS-CHK-RC
+    IF WS-CHK-RC NOT = RC-OK
+       MOVE RC-INTEGRITY TO WS-FAIL-RC
+       MOVE "CHECKSUM_NON_CALCOLABILE" TO WS-DIAG-TXT
+       MOVE MOV-SEQ TO WS-NUM9
+       PERFORM FAIL-WITH
+       EXIT PARAGRAPH
+    END-IF
+    MOVE WS-CHK-OUT TO MOV-CHK
+    MOVE MOV-REC TO WS-UNIT(1:170)
+    MOVE X"0A" TO WS-UNIT(171:1)
+    MOVE WS-JRN-PATH TO WS-APP-PATH
+    MOVE "N" TO WS-APP-CREATED
+    OPEN EXTEND APP-FILE
+    IF WS-FS-APP = "35"
+       MOVE "S" TO WS-APP-CREATED
+       OPEN OUTPUT APP-FILE
+    END-IF
+    IF WS-FS-APP NOT = "00" AND WS-FS-APP NOT = "05"
+       MOVE RC-IO-ERROR TO WS-FAIL-RC
+       MOVE "APERTURA_SCRITTURA" TO WS-DIAG-TXT
+       MOVE MOV-SEQ TO WS-NUM9
+       PERFORM FAIL-WITH
+       EXIT PARAGRAPH
+    END-IF
+    WRITE AP-REC FROM WS-UNIT
+    IF WS-FS-APP NOT = "00"
+       MOVE RC-IO-ERROR TO WS-FAIL-RC
+       MOVE "SCRITTURA_FALLITA" TO WS-DIAG-TXT
+       MOVE MOV-SEQ TO WS-NUM9
+       PERFORM FAIL-WITH
+    END-IF
+    CLOSE APP-FILE
+    IF WS-RC = RC-OK AND WS-FS-APP NOT = "00"
+       MOVE RC-IO-ERROR TO WS-FAIL-RC
+       MOVE "CHIUSURA_FALLITA" TO WS-DIAG-TXT
+       MOVE MOV-SEQ TO WS-NUM9
+       PERFORM FAIL-WITH
+    END-IF
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    MOVE WS-JRN-PATH TO WS-P-PATH-A
+    MOVE MOV-SEQ TO WS-CUR
+    MOVE "FSYNC_GIORNALE" TO WS-DIAG-TXT
+    PERFORM DO-FSYNC-FILE
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    IF WS-APP-CREATED = "S"
+       MOVE MOV-SEQ TO WS-CUR
+       MOVE "FSYNC_DIR_GIORNALE" TO WS-DIAG-TXT
+       PERFORM DO-FSYNC-DIR
+       IF WS-RC NOT = RC-OK
+          EXIT PARAGRAPH
+       END-IF
+    END-IF
+    MOVE WS-NEWSTK TO STK-ON-HAND(WS-REQ-MIDX)
+    IF JRQ-TYPE = "I"
+       MOVE "S" TO STK-HAS-INIT(WS-REQ-MIDX)
+    END-IF
+    ADD 1 TO WS-NREC
+    MOVE MOV-CHK TO WS-LAST-CHK
+    MOVE WS-REQ-UTC TO WS-LAST-TS
+    PERFORM FILL-STATE
+    MOVE MOV-SEQ TO JRS-SEQ
+    MOVE "SCRITTO" TO WS-RESULT
+    .
+
+*> ============================================================
+*> SCANSIONE E VERIFICA DI movimenti.dat
+*> ============================================================
+SCAN-JOURNAL.
+    MOVE RC-OK TO WS-RC
+    MOVE SPACES TO WS-DIAG
+    MOVE 0 TO WS-NREC
+    MOVE 0 TO WS-TAIL-LEN
+    MOVE 0 TO WS-NOPID
+    MOVE 0 TO WS-LAST-CHK
+    MOVE 0 TO WS-LAST-TS
+    MOVE "N" TO WS-JRN-ABSENT
+    PERFORM RESET-STOCK
+    OPEN INPUT JRN-FILE
+    EVALUATE WS-FS-JRN
+       WHEN "00"
+          CONTINUE
+       WHEN "35"
+          MOVE "S" TO WS-JRN-ABSENT
+          IF WS-REQUIRE-FILE = "S"
+             MOVE 0 TO WS-CUR
+             MOVE "FILE_ASSENTE" TO WS-DIAG-TXT
+             PERFORM FAIL-IO
+          END-IF
+          EXIT PARAGRAPH
+       WHEN OTHER
+          MOVE WS-NREC TO WS-CUR
+          MOVE "APERTURA_GIORNALE" TO WS-DIAG-TXT
+          PERFORM FAIL-IO
+          EXIT PARAGRAPH
+    END-EVALUATE
+    MOVE 0 TO WS-FILL
+    MOVE "N" TO WS-EOF
+    PERFORM UNTIL WS-EOF = "S" OR WS-RC NOT = RC-OK
+       READ JRN-FILE
+          AT END
+             MOVE "S" TO WS-EOF
+          NOT AT END
+             ADD 1 TO WS-FILL
+             MOVE JB-REC TO WS-UNIT(WS-FILL:1)
+             IF WS-FILL = 171
+                PERFORM PROCESS-UNIT
+                MOVE 0 TO WS-FILL
+             END-IF
+       END-READ
+       IF WS-EOF NOT = "S" AND WS-FS-JRN NOT = "00"
+          MOVE WS-NREC TO WS-CUR
+          MOVE "LETTURA_FALLITA" TO WS-DIAG-TXT
+          PERFORM FAIL-IO
+       END-IF
+    END-PERFORM
+    CLOSE JRN-FILE
+    IF WS-RC = RC-OK AND WS-FS-JRN NOT = "00"
+       MOVE WS-NREC TO WS-CUR
+       MOVE "CHIUSURA_GIORNALE" TO WS-DIAG-TXT
+       PERFORM FAIL-IO
+       EXIT PARAGRAPH
+    END-IF
+    IF WS-RC = RC-OK AND WS-FILL > 0
+       PERFORM CHECK-TAIL
+    END-IF
+    .
+
+PROCESS-UNIT.
+    COMPUTE WS-CUR = WS-NREC + 1
+    IF WS-CUR > 5000
+       MOVE "CAPACITA_GIORNALE" TO WS-DIAG-TXT
+       PERFORM FAIL-IO
+       EXIT PARAGRAPH
+    END-IF
+    IF WS-UNIT(171:1) NOT = X"0A"
+       MOVE "TERMINATORE_RIGA_ASSENTE" TO WS-DIAG-TXT
+       PERFORM FAIL-INT
+       EXIT PARAGRAPH
+    END-IF
+    MOVE 170 TO WS-LIM
+    MOVE "M" TO WS-MODE
+    PERFORM CHECK-CLASSES
+    IF WS-CLASS-OK = "N"
+       MOVE "RECORD_NON_VALIDO" TO WS-DIAG-TXT
+       PERFORM FAIL-CLASS
+       EXIT PARAGRAPH
+    END-IF
+    MOVE WS-UNIT(1:170) TO MOV-REC
+    IF MOV-SEQ NOT = WS-CUR
+       MOVE "PROGRESSIVO_NON_CONSECUTIVO" TO WS-DIAG-TXT
+       PERFORM FAIL-INT
+       EXIT PARAGRAPH
+    END-IF
+    MOVE FUNCTION LOWER-CASE(MOV-OPID) TO WS-SEARCH-OPID
+    PERFORM FIND-OPID
+    IF WS-FOUND-IDX > 0
+       MOVE "OPID_DUPLICATO" TO WS-DIAG-TXT
+       PERFORM FAIL-INT
+       EXIT PARAGRAPH
+    END-IF
+    IF WS-NOPID >= 6000
+       MOVE "CAPACITA_OPID" TO WS-DIAG-TXT
+       PERFORM FAIL-IO
+       EXIT PARAGRAPH
+    END-IF
+    MOVE MOV-MAT TO WS-SEARCH-MAT
+    PERFORM FIND-MATERIAL
+    IF WS-MIDX = 0
+       MOVE "MATERIALE_SCONOSCIUTO" TO WS-DIAG-TXT
+       PERFORM FAIL-INT
+       EXIT PARAGRAPH
+    END-IF
+    MOVE MOV-TS-UTC TO WS-TS14
+    PERFORM VALIDATE-UTC
+    IF WS-UTC-OK = "N"
+       MOVE "DATA_ORA_NON_VALIDA" TO WS-DIAG-TXT
+       PERFORM FAIL-INT
+       EXIT PARAGRAPH
+    END-IF
+    IF MOV-TS-UTC < WS-LAST-TS
+       MOVE RC-TS-ORDER TO WS-FAIL-RC
+       MOVE "DATA_ORA_NON_CRESCENTE" TO WS-DIAG-TXT
+       MOVE WS-CUR TO WS-NUM9
+       PERFORM FAIL-WITH
+       EXIT PARAGRAPH
+    END-IF
+    IF MOV-TZ-MIN < -840 OR MOV-TZ-MIN > 840
+       MOVE "FUSO_FUORI_INTERVALLO" TO WS-DIAG-TXT
+       PERFORM FAIL-INT
+       EXIT PARAGRAPH
+    END-IF
+    MOVE "V" TO WS-CHK-FUNC
+    MOVE WS-LAST-CHK TO WS-PREV-CHK
+    CALL "MAGCHK" USING WS-CHK-FUNC MOV-REC WS-PREV-CHK
+                        WS-CHK-OUT WS-CHK-RC
+    IF WS-CHK-RC NOT = RC-OK
+       MOVE "CHECKSUM_ERRATO" TO WS-DIAG-TXT
+       PERFORM FAIL-INT
+       EXIT PARAGRAPH
+    END-IF
+    PERFORM CHECK-RECORD-RULES
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    MOVE WS-UNIT(1:170) TO JT-REC(WS-CUR)
+    MOVE WS-MIDX TO JT-MAT(WS-CUR)
+    ADD 1 TO WS-NOPID
+    MOVE FUNCTION LOWER-CASE(MOV-OPID) TO OT-OPID(WS-NOPID)
+    MOVE "M" TO OT-SRC(WS-NOPID)
+    MOVE WS-CUR TO OT-SEQ(WS-NOPID)
+    MOVE MOV-CHK TO WS-LAST-CHK
+    MOVE MOV-TS-UTC TO WS-LAST-TS
+    ADD 1 TO WS-NREC
+    .
+
+CHECK-RECORD-RULES.
+    EVALUATE TRUE
+       WHEN MOV-IS-INIT
+          IF MOV-DELTA NOT = MOV-QTY OR MOV-REF-SEQ NOT = 0
+             MOVE "RECORD_I_INCOERENTE" TO WS-DIAG-TXT
+             PERFORM FAIL-INT
+             EXIT PARAGRAPH
+          END-IF
+          IF STK-INIT-DONE(WS-MIDX)
+             MOVE "INVENTARIO_DUPLICATO" TO WS-DIAG-TXT
+             PERFORM FAIL-INT
+             EXIT PARAGRAPH
+          END-IF
+       WHEN MOV-IS-LOAD
+          IF MOV-QTY = 0 OR MOV-DELTA NOT = MOV-QTY
+             OR MOV-REF-SEQ NOT = 0
+             MOVE "RECORD_C_INCOERENTE" TO WS-DIAG-TXT
+             PERFORM FAIL-INT
+             EXIT PARAGRAPH
+          END-IF
+          IF NOT STK-INIT-DONE(WS-MIDX)
+             MOVE "CARICO_SENZA_INVENTARIO" TO WS-DIAG-TXT
+             PERFORM FAIL-INT
+             EXIT PARAGRAPH
+          END-IF
+       WHEN MOV-IS-OUT
+          COMPUTE WS-EXP = 0 - MOV-QTY
+          IF MOV-QTY = 0 OR MOV-DELTA NOT = WS-EXP
+             OR MOV-REF-SEQ NOT = 0
+             MOVE "RECORD_U_INCOERENTE" TO WS-DIAG-TXT
+             PERFORM FAIL-INT
+             EXIT PARAGRAPH
+          END-IF
+          IF NOT STK-INIT-DONE(WS-MIDX)
+             MOVE "USCITA_SENZA_INVENTARIO" TO WS-DIAG-TXT
+             PERFORM FAIL-INT
+             EXIT PARAGRAPH
+          END-IF
+       WHEN MOV-IS-ADJ
+          IF MOV-DELTA = 0
+             MOVE "RECORD_R_DELTA_NULLO" TO WS-DIAG-TXT
+             PERFORM FAIL-INT
+             EXIT PARAGRAPH
+          END-IF
+          COMPUTE WS-EXP = FUNCTION ABS(MOV-DELTA)
+          IF MOV-QTY NOT = WS-EXP
+             MOVE "RECORD_R_INCOERENTE" TO WS-DIAG-TXT
+             PERFORM FAIL-INT
+             EXIT PARAGRAPH
+          END-IF
+          IF MOV-REASON = SPACES
+             MOVE "RECORD_R_SENZA_MOTIVO" TO WS-DIAG-TXT
+             PERFORM FAIL-INT
+             EXIT PARAGRAPH
+          END-IF
+          IF NOT STK-INIT-DONE(WS-MIDX)
+             MOVE "RETTIFICA_SENZA_INVENTARIO" TO WS-DIAG-TXT
+             PERFORM FAIL-INT
+             EXIT PARAGRAPH
+          END-IF
+          IF MOV-REF-SEQ NOT = 0
+             IF MOV-REF-SEQ >= WS-CUR
+                MOVE "RETTIFICA_RIF_INESISTENTE" TO WS-DIAG-TXT
+                PERFORM FAIL-INT
+                EXIT PARAGRAPH
+             END-IF
+             IF JT-MAT(MOV-REF-SEQ) NOT = WS-MIDX
+                MOVE "RETTIFICA_RIF_MATERIALE" TO WS-DIAG-TXT
+                PERFORM FAIL-INT
+                EXIT PARAGRAPH
+             END-IF
+          END-IF
+    END-EVALUATE
+    COMPUTE WS-NEWSTK = STK-ON-HAND(WS-MIDX) + MOV-DELTA
+    IF WS-NEWSTK < 0
+       MOVE "GIACENZA_NEGATIVA" TO WS-DIAG-TXT
+       PERFORM FAIL-INT
+       EXIT PARAGRAPH
+    END-IF
+    IF WS-NEWSTK > 999999999
+       MOVE "GIACENZA_OLTRE_LIMITE" TO WS-DIAG-TXT
+       PERFORM FAIL-INT
+       EXIT PARAGRAPH
+    END-IF
+    MOVE WS-NEWSTK TO STK-ON-HAND(WS-MIDX)
+    IF MOV-IS-INIT
+       MOVE "S" TO STK-HAS-INIT(WS-MIDX)
+    END-IF
+    .
+
+CHECK-TAIL.
+    MOVE WS-FILL TO WS-TAIL-LEN
+    MOVE WS-FILL TO WS-LIM
+    MOVE "M" TO WS-MODE
+    PERFORM CHECK-CLASSES
+    COMPUTE WS-CUR = WS-NREC + 1
+    IF WS-CLASS-OK = "N"
+       MOVE "CODA_NON_VALIDA" TO WS-DIAG-TXT
+       PERFORM FAIL-CLASS
+       EXIT PARAGRAPH
+    END-IF
+    IF WS-TAIL-LEN >= 9
+       MOVE WS-UNIT(1:9) TO WS-TAIL-SEQ
+       IF WS-TAIL-SEQ NOT = WS-CUR
+          MOVE "CODA_PROGRESSIVO_ERRATO" TO WS-DIAG-TXT
+          PERFORM FAIL-INT
+          EXIT PARAGRAPH
+       END-IF
+    END-IF
+    MOVE RC-JOURNAL-PARTIAL TO WS-FAIL-RC
+    MOVE "RECORD_INCOMPLETO_IN_CODA" TO WS-DIAG-TXT
+    MOVE WS-TAIL-LEN TO WS-NUM9
+    PERFORM FAIL-WITH
+    .
+
+*> ============================================================
+*> CLASSI DEI BYTE PER POSIZIONE E DATA/ORA UTC
+*> ============================================================
+CHECK-CLASSES.
+    MOVE "S" TO WS-CLASS-OK
+    MOVE 0 TO WS-BAD-POS
+    PERFORM VARYING WS-P FROM 1 BY 1
+            UNTIL WS-P > WS-LIM OR WS-CLASS-OK = "N"
+       MOVE WS-UNIT(WS-P:1) TO WS-CH
+       IF WS-MODE = "T"
+          PERFORM THR-CLASS-OF-POS
+       ELSE
+          PERFORM CLASS-OF-POS
+       END-IF
+       IF WS-CLASS-OK = "N"
+          MOVE WS-P TO WS-BAD-POS
+       END-IF
+    END-PERFORM
+    .
+
+CLASS-OF-POS.
+    EVALUATE TRUE
+       WHEN WS-P <= 9
+          PERFORM TEST-DIGIT
+       WHEN WS-P <= 45
+          IF WS-P = 18 OR WS-P = 23 OR WS-P = 28 OR WS-P = 33
+             IF WS-CH NOT = "-"
+                MOVE "N" TO WS-CLASS-OK
+             END-IF
+          ELSE
+             PERFORM TEST-HEX
+          END-IF
+       WHEN WS-P <= 59
+          PERFORM TEST-DIGIT
+       WHEN WS-P = 60
+          PERFORM TEST-SIGN
+       WHEN WS-P <= 64
+          PERFORM TEST-DIGIT
+       WHEN WS-P = 65
+          IF WS-CH NOT = "I" AND WS-CH NOT = "C"
+             AND WS-CH NOT = "U" AND WS-CH NOT = "R"
+             MOVE "N" TO WS-CLASS-OK
+          END-IF
+       WHEN WS-P <= 75
+          PERFORM TEST-MATCHAR
+       WHEN WS-P <= 82
+          PERFORM TEST-DIGIT
+       WHEN WS-P = 83
+          PERFORM TEST-SIGN
+       WHEN WS-P <= 99
+          PERFORM TEST-DIGIT
+       WHEN WS-P <= 159
+          PERFORM TEST-PRINT
+       WHEN WS-P <= 169
+          PERFORM TEST-DIGIT
+       WHEN OTHER
+          IF WS-CH NOT = "#"
+             MOVE "N" TO WS-CLASS-OK
+          END-IF
+    END-EVALUATE
+    .
+
+THR-CLASS-OF-POS.
+    EVALUATE TRUE
+       WHEN WS-P <= 9
+          PERFORM TEST-DIGIT
+       WHEN WS-P <= 45
+          IF WS-P = 18 OR WS-P = 23 OR WS-P = 28 OR WS-P = 33
+             IF WS-CH NOT = "-"
+                MOVE "N" TO WS-CLASS-OK
+             END-IF
+          ELSE
+             PERFORM TEST-HEX
+          END-IF
+       WHEN WS-P <= 59
+          PERFORM TEST-DIGIT
+       WHEN WS-P <= 69
+          PERFORM TEST-MATCHAR
+       WHEN WS-P <= 76
+          PERFORM TEST-DIGIT
+       WHEN OTHER
+          IF WS-CH NOT = "#"
+             MOVE "N" TO WS-CLASS-OK
+          END-IF
+    END-EVALUATE
+    .
+
+TEST-DIGIT.
+    IF WS-CH < "0" OR WS-CH > "9"
+       MOVE "N" TO WS-CLASS-OK
+    END-IF
+    .
+
+TEST-HEX.
+    IF NOT ((WS-CH >= "0" AND WS-CH <= "9")
+            OR (WS-CH >= "A" AND WS-CH <= "F")
+            OR (WS-CH >= "a" AND WS-CH <= "f"))
+       MOVE "N" TO WS-CLASS-OK
+    END-IF
+    .
+
+TEST-HEX-LOWER.
+    IF NOT ((WS-CH >= "0" AND WS-CH <= "9")
+            OR (WS-CH >= "a" AND WS-CH <= "f"))
+       MOVE "N" TO WS-CLASS-OK
+    END-IF
+    .
+
+TEST-SIGN.
+    IF WS-CH NOT = "+" AND WS-CH NOT = "-"
+       MOVE "N" TO WS-CLASS-OK
+    END-IF
+    .
+
+TEST-MATCHAR.
+    IF NOT ((WS-CH >= "A" AND WS-CH <= "Z") OR WS-CH = " ")
+       MOVE "N" TO WS-CLASS-OK
+    END-IF
+    .
+
+TEST-PRINT.
+    IF WS-CH < " " OR WS-CH > "~"
+       MOVE "N" TO WS-CLASS-OK
+    END-IF
+    .
+
+VALIDATE-UTC.
+    MOVE "S" TO WS-UTC-OK
+    IF WS-T-YYYY < 1999 OR WS-T-YYYY > 2100
+       MOVE "N" TO WS-UTC-OK
+       EXIT PARAGRAPH
+    END-IF
+    IF WS-T-MM < 1 OR WS-T-MM > 12
+       MOVE "N" TO WS-UTC-OK
+       EXIT PARAGRAPH
+    END-IF
+    EVALUATE WS-T-MM
+       WHEN 1
+       WHEN 3
+       WHEN 5
+       WHEN 7
+       WHEN 8
+       WHEN 10
+       WHEN 12
+          MOVE 31 TO WS-DIM
+       WHEN 4
+       WHEN 6
+       WHEN 9
+       WHEN 11
+          MOVE 30 TO WS-DIM
+       WHEN OTHER
+          MOVE 28 TO WS-DIM
+          IF FUNCTION MOD(WS-T-YYYY, 4) = 0
+             AND (FUNCTION MOD(WS-T-YYYY, 100) NOT = 0
+                  OR FUNCTION MOD(WS-T-YYYY, 400) = 0)
+             MOVE 29 TO WS-DIM
+          END-IF
+    END-EVALUATE
+    IF WS-T-DD < 1 OR WS-T-DD > WS-DIM
+       MOVE "N" TO WS-UTC-OK
+       EXIT PARAGRAPH
+    END-IF
+    IF WS-T-HH > 23 OR WS-T-MI > 59 OR WS-T-SS > 59
+       MOVE "N" TO WS-UTC-OK
+    END-IF
+    .
+
+*> ============================================================
+*> SCANSIONE DI soglie.dat (con validazione UTC e coda)
+*> ============================================================
+SCAN-THRESHOLDS.
+    MOVE RC-OK TO WS-RC
+    MOVE 0 TO WS-NTHR
+    OPEN INPUT THR-FILE
+    EVALUATE WS-FS-THR
+       WHEN "00"
+          CONTINUE
+       WHEN "35"
+          EXIT PARAGRAPH
+       WHEN OTHER
+          MOVE 0 TO WS-CUR
+          MOVE "SOGLIE_APERTURA" TO WS-DIAG-TXT
+          PERFORM FAIL-IO
+          EXIT PARAGRAPH
+    END-EVALUATE
+    MOVE 0 TO WS-FILL
+    MOVE "N" TO WS-EOF
+    PERFORM UNTIL WS-EOF = "S" OR WS-RC NOT = RC-OK
+       READ THR-FILE
+          AT END
+             MOVE "S" TO WS-EOF
+          NOT AT END
+             ADD 1 TO WS-FILL
+             MOVE TB-REC TO WS-UNIT(WS-FILL:1)
+             IF WS-FILL = 78
+                PERFORM PROCESS-THR-UNIT
+                MOVE 0 TO WS-FILL
+             END-IF
+       END-READ
+       IF WS-EOF NOT = "S" AND WS-FS-THR NOT = "00"
+          MOVE WS-NTHR TO WS-CUR
+          MOVE "SOGLIE_LETTURA_FALLITA" TO WS-DIAG-TXT
+          PERFORM FAIL-IO
+       END-IF
+    END-PERFORM
+    CLOSE THR-FILE
+    IF WS-RC = RC-OK AND WS-FS-THR NOT = "00"
+       MOVE WS-NTHR TO WS-CUR
+       MOVE "SOGLIE_CHIUSURA_FALLITA" TO WS-DIAG-TXT
+       PERFORM FAIL-IO
+       EXIT PARAGRAPH
+    END-IF
+    IF WS-RC = RC-OK AND WS-FILL > 0
+       MOVE WS-FILL TO WS-LIM
+       MOVE "T" TO WS-MODE
+       PERFORM CHECK-CLASSES
+       COMPUTE WS-CUR = WS-NTHR + 1
+       IF WS-CLASS-OK = "N"
+          MOVE "SOGLIE_CODA_NON_VALIDA" TO WS-DIAG-TXT
+          PERFORM FAIL-CLASS
+          EXIT PARAGRAPH
+       END-IF
+       IF WS-FILL >= 9
+          MOVE WS-UNIT(1:9) TO WS-TAIL-SEQ
+          IF WS-TAIL-SEQ NOT = WS-CUR
+             MOVE "SOGLIE_CODA_PROGRESSIVO" TO WS-DIAG-TXT
+             PERFORM FAIL-INT
+             EXIT PARAGRAPH
+          END-IF
+       END-IF
+       MOVE WS-FILL TO WS-TAIL-LEN
+       MOVE RC-JOURNAL-PARTIAL TO WS-FAIL-RC
+       MOVE "SOGLIE_RECORD_INCOMPLETO" TO WS-DIAG-TXT
+       MOVE WS-FILL TO WS-NUM9
+       PERFORM FAIL-WITH
+    END-IF
+    .
+
+PROCESS-THR-UNIT.
+    COMPUTE WS-CUR = WS-NTHR + 1
+    IF WS-CUR > 1000
+       MOVE "CAPACITA_SOGLIE" TO WS-DIAG-TXT
+       PERFORM FAIL-IO
+       EXIT PARAGRAPH
+    END-IF
+    IF WS-UNIT(78:1) NOT = X"0A"
+       MOVE "SOGLIE_TERMINATORE_ASSENTE" TO WS-DIAG-TXT
+       PERFORM FAIL-INT
+       EXIT PARAGRAPH
+    END-IF
+    MOVE 77 TO WS-LIM
+    MOVE "T" TO WS-MODE
+    PERFORM CHECK-CLASSES
+    IF WS-CLASS-OK = "N"
+       MOVE "SOGLIE_RECORD_NON_VALIDO" TO WS-DIAG-TXT
+       PERFORM FAIL-CLASS
+       EXIT PARAGRAPH
+    END-IF
+    MOVE WS-UNIT(1:77) TO THR-REC
+    IF THR-SEQ NOT = WS-CUR
+       MOVE "SOGLIE_PROGRESSIVO" TO WS-DIAG-TXT
+       PERFORM FAIL-INT
+       EXIT PARAGRAPH
+    END-IF
+    MOVE WS-UNIT(46:14) TO WS-TS14
+    PERFORM VALIDATE-UTC
+    IF WS-UTC-OK = "N"
+       MOVE "SOGLIE_DATA_ORA_NON_VALIDA" TO WS-DIAG-TXT
+       PERFORM FAIL-INT
+       EXIT PARAGRAPH
+    END-IF
+    MOVE THR-MAT TO WS-SEARCH-MAT
+    PERFORM FIND-MATERIAL
+    IF WS-MIDX = 0
+       MOVE "SOGLIE_MATERIALE" TO WS-DIAG-TXT
+       PERFORM FAIL-INT
+       EXIT PARAGRAPH
+    END-IF
+    MOVE FUNCTION LOWER-CASE(THR-OPID) TO WS-SEARCH-OPID
+    PERFORM FIND-OPID
+    IF WS-FOUND-IDX > 0
+       MOVE "OPID_DUPLICATO_GLOBALE" TO WS-DIAG-TXT
+       PERFORM FAIL-INT
+       EXIT PARAGRAPH
+    END-IF
+    IF WS-NOPID >= 6000
+       MOVE "CAPACITA_OPID" TO WS-DIAG-TXT
+       PERFORM FAIL-IO
+       EXIT PARAGRAPH
+    END-IF
+    ADD 1 TO WS-NOPID
+    MOVE FUNCTION LOWER-CASE(THR-OPID) TO OT-OPID(WS-NOPID)
+    MOVE "T" TO OT-SRC(WS-NOPID)
+    MOVE WS-CUR TO OT-SEQ(WS-NOPID)
+    ADD 1 TO WS-NTHR
+    .
+
+*> ============================================================
+*> RECUPERO TRANSAZIONALE CON MANIFEST BINARIO 416 BYTE (v0.2)
+*> Stati: IDLE -> PREPARING -> PREPARED -> COMMITTING ->
+*>        COMMITTED / (ROLLING_BACK -> ROLLED_BACK)
+*> ============================================================
+DO-RECOVER.
+>>IF TEST-HOOKS IS DEFINED
+    MOVE SPACES TO WS-HK-ENV
+    ACCEPT WS-HK-ENV FROM ENVIRONMENT "MAGJRN_ABORT_AT"
+>>END-IF
+    PERFORM MANIFEST-LOAD
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    IF WS-TX-PRESENT = "N"
+       PERFORM RECOVER-FROM-IDLE
+       EXIT PARAGRAPH
+    END-IF
+    PERFORM LOAD-VARS-FROM-TX
+    EVALUATE TX-STATE
+       WHEN "PREPARING   "
+          PERFORM RECOVER-PREPARING
+       WHEN "PREPARED    "
+          PERFORM RECOVER-PREPARED
+       WHEN "COMMITTING  "
+          PERFORM RECOVER-COMMITTING
+       WHEN "COMMITTED   "
+          PERFORM RECOVER-COMMITTED
+       WHEN "ROLLING_BACK"
+          PERFORM RECOVER-ROLLING-BACK
+       WHEN "ROLLED_BACK "
+          PERFORM RECOVER-ROLLED-BACK
+       WHEN OTHER
+          MOVE "MANIFEST_CORROTTO" TO WS-DIAG-TXT
+          PERFORM FAIL-INT0
+    END-EVALUATE
+    .
+
+LOAD-VARS-FROM-TX.
+    MOVE TX-REC-N TO WS-REC-N
+    MOVE TX-REC-CHK TO WS-REC-CHK
+    MOVE TX-TAIL-LEN TO WS-REC-TAIL
+    MOVE TX-FRAG TO WS-FRAG
+    MOVE TX-ORIG-SHA256 TO WS-ORIG-SHA
+    MOVE TX-VALID-SHA256 TO WS-VALID-SHA
+    MOVE TX-BAK-MODE TO WS-BLK-MODE
+    MOVE TX-DIAG TO WS-ORIG-DIAG
+    COMPUTE WS-VALID-BYTES = WS-REC-N * 171
+    .
+
+RECOVER-FROM-IDLE.
+    PERFORM SCAN-JOURNAL
+    IF WS-RC = RC-OK
+       PERFORM RECOVER-CLEAN-CASE
+       EXIT PARAGRAPH
+    END-IF
+    IF WS-RC NOT = RC-JOURNAL-PARTIAL
+       EXIT PARAGRAPH
+    END-IF
+    MOVE WS-NREC TO WS-REC-N
+    MOVE WS-LAST-CHK TO WS-REC-CHK
+    MOVE WS-TAIL-LEN TO WS-REC-TAIL
+    MOVE LOW-VALUES TO WS-FRAG
+    MOVE WS-UNIT(1:WS-REC-TAIL) TO WS-FRAG(1:WS-REC-TAIL)
+    COMPUTE WS-VALID-BYTES = WS-REC-N * 171
+    MOVE RC-OK TO WS-RC
+    MOVE SPACES TO WS-DIAG
+    *> Calcola SHA-256 dell'originale intero e della parte valida
+    MOVE WS-JRN-PATH TO WS-P-PATH-A
+    MOVE -1 TO WS-P-EXPLEN
+    MOVE "SHA256_ORIGINALE" TO WS-DIAG-TXT
+    PERFORM DO-SHA256-FILE
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    MOVE WS-P-HEX TO WS-ORIG-SHA
+    MOVE WS-JRN-PATH TO WS-P-PATH-A
+    MOVE WS-VALID-BYTES TO WS-P-EXPLEN
+    MOVE "SHA256_VALIDO" TO WS-DIAG-TXT
+    PERFORM DO-SHA256-FILE
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    MOVE WS-P-HEX TO WS-VALID-SHA
+    *> Analisi orfano (.orfano + .orfano.001..999) e pre-check archivi
+    PERFORM ORPHAN-FIND-EXISTING
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    PERFORM PRECHECK-ARCHIVE-SLOTS
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    *> Crea manifest in stato PREPARING
+    MOVE LOW-VALUES TO WS-TX-BUF
+    MOVE "#MAGRTX2" TO TX-MAGIC
+    MOVE "PREPARING   " TO TX-STATE
+    MOVE WS-REC-N TO TX-REC-N
+    MOVE WS-REC-CHK TO TX-REC-CHK
+    MOVE WS-REC-TAIL TO TX-TAIL-LEN
+    MOVE WS-FRAG TO TX-FRAG
+    MOVE WS-ORIG-SHA TO TX-ORIG-SHA256
+    MOVE WS-VALID-SHA TO TX-VALID-SHA256
+    MOVE WS-BLK-MODE TO TX-BAK-MODE
+    MOVE "N" TO TX-ORF-DONE
+    MOVE 0 TO TX-ORF-ROT
+    MOVE SPACES TO TX-DIAG
+    MOVE "#" TO TX-END
+    PERFORM MANIFEST-WRITE
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    PERFORM RECOVER-PREPARING
+    .
+
+RECOVER-CLEAN-CASE.
+    IF WS-JRN-ABSENT = "S"
+       PERFORM CHECK-TRACES
+       IF WS-TRACES = "S"
+          MOVE "GIORNALE_ASSENTE_CON_TRACCE" TO WS-DIAG-TXT
+          PERFORM FAIL-INT0
+          EXIT PARAGRAPH
+       END-IF
+    END-IF
+    PERFORM FILL-STATE
+    MOVE WS-BAK-PATH TO WS-P-PATH-A
+    PERFORM CHECK-EXISTS-POSIX
+    IF WS-EXISTS = "E"
+       MOVE "BACKUP_NON_ACCESSIBILE" TO WS-DIAG-TXT
+       PERFORM FAIL-IO0
+       EXIT PARAGRAPH
+    END-IF
+    IF WS-EXISTS = "S"
+       MOVE WS-BAK-PATH TO WS-ARC-SRC
+       MOVE "B" TO WS-ARC-KIND
+       PERFORM ARCHIVE-FILE
+       IF WS-RC = RC-OK
+          MOVE "BACKUP_ARCHIVIATO" TO WS-RESULT
+       END-IF
+    ELSE
+       MOVE "NESSUN_RECUPERO" TO WS-RESULT
+    END-IF
+    .
+
+*> ---- Stato PREPARING ----
+RECOVER-PREPARING.
+    *> Verifica che l'originale corrisponda esattamente al manifest
+    MOVE WS-JRN-PATH TO WS-P-PATH-A
+    MOVE -1 TO WS-P-EXPLEN
+    MOVE "SHA256_ORIGINALE" TO WS-DIAG-TXT
+    PERFORM DO-SHA256-FILE
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    IF WS-P-HEX NOT = WS-ORIG-SHA
+       MOVE "ORIGINALE_CAMBIATO" TO WS-DIAG-TXT
+       PERFORM FAIL-INT0
+       EXIT PARAGRAPH
+    END-IF
+    PERFORM RESCAN-ORIGINAL
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    PERFORM BACKUP-DECIDE-AND-WRITE
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    PERFORM WRITE-NEW-JOURNAL
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    PERFORM VERIFY-NEW
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    PERFORM ORPHAN-FIND-EXISTING
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    PERFORM ORPHAN-PREPARE-AND-COMMIT
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    MOVE "S" TO TX-ORF-DONE
+    MOVE WS-BLK-MODE TO TX-BAK-MODE
+    MOVE "PREPARED    " TO TX-STATE
+    PERFORM MANIFEST-WRITE
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+>>IF TEST-HOOKS IS DEFINED
+    MOVE "C01" TO WS-HK-TAG
+    PERFORM HOOK
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+>>END-IF
+    PERFORM RECOVER-PREPARED
+    .
+
+*> ---- Stato PREPARED ----
+RECOVER-PREPARED.
+    PERFORM VERIFY-BACKUP-EXACT
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    *> Verifica o rigenera movimenti.dat.nuovo da backup
+    MOVE WS-NEW-PATH TO WS-P-PATH-A
+    PERFORM CHECK-EXISTS-POSIX
+    IF WS-EXISTS = "S"
+       PERFORM VERIFY-NEW
+    END-IF
+    IF WS-EXISTS NOT = "S" OR WS-RC NOT = RC-OK
+       MOVE RC-OK TO WS-RC
+       MOVE SPACES TO WS-DIAG
+       MOVE WS-BAK-PATH TO WS-ALT-PATH
+       PERFORM SCAN-ALT
+       IF WS-RC NOT = RC-JOURNAL-PARTIAL
+          MOVE "ROLLBACK_BACKUP_CORROTTO" TO WS-DIAG-TXT
+          PERFORM FAIL-INT0
+          EXIT PARAGRAPH
+       END-IF
+       MOVE RC-OK TO WS-RC
+       PERFORM WRITE-NEW-JOURNAL
+       IF WS-RC NOT = RC-OK
+          EXIT PARAGRAPH
+       END-IF
+       PERFORM VERIFY-NEW
+       IF WS-RC NOT = RC-OK
+          EXIT PARAGRAPH
+       END-IF
+    END-IF
+    MOVE "COMMITTING  " TO TX-STATE
+    PERFORM MANIFEST-WRITE
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+>>IF TEST-HOOKS IS DEFINED
+    MOVE "C02" TO WS-HK-TAG
+    PERFORM HOOK
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+>>END-IF
+    PERFORM RECOVER-COMMITTING
+    .
+
+*> ---- Stato COMMITTING ----
+RECOVER-COMMITTING.
+    *> Backup deve essere intatto e conforme al manifest
+    PERFORM VERIFY-BACKUP-EXACT
+    IF WS-RC NOT = RC-OK
+       MOVE "ROLLBACK_BACKUP_CORROTTO" TO WS-DIAG-TXT
+       PERFORM FAIL-INT0
+       EXIT PARAGRAPH
+    END-IF
+    *> Caso A: movimenti.dat e' ancora l'originale (commit non avvenuto)?
+    MOVE WS-JRN-PATH TO WS-P-PATH-A
+    PERFORM CHECK-EXISTS-POSIX
+    IF WS-EXISTS = "S"
+       MOVE WS-JRN-PATH TO WS-P-PATH-A
+       MOVE WS-BAK-PATH TO WS-P-PATH-B
+       MOVE -1 TO WS-P-EXPLEN
+       MOVE "CONFRONTO_ORIG" TO WS-DIAG-TXT
+       PERFORM DO-COMPARE-FILES
+       IF WS-RC NOT = RC-OK
+          EXIT PARAGRAPH
+       END-IF
+       IF WS-P-EQ = 1
+          *> Conferma SHA-256 originale
+          MOVE WS-JRN-PATH TO WS-P-PATH-A
+          MOVE -1 TO WS-P-EXPLEN
+          MOVE "SHA256_ORIGINALE" TO WS-DIAG-TXT
+          PERFORM DO-SHA256-FILE
+          IF WS-RC NOT = RC-OK
+             EXIT PARAGRAPH
+          END-IF
+          IF WS-P-HEX = WS-ORIG-SHA
+             *> Assicura che .nuovo esista e sia verificato
+             MOVE WS-NEW-PATH TO WS-P-PATH-A
+             PERFORM CHECK-EXISTS-POSIX
+             IF WS-EXISTS = "S"
+                PERFORM VERIFY-NEW
+             END-IF
+             IF WS-EXISTS NOT = "S" OR WS-RC NOT = RC-OK
+                MOVE RC-OK TO WS-RC
+                MOVE WS-BAK-PATH TO WS-ALT-PATH
+                PERFORM SCAN-ALT
+                MOVE RC-OK TO WS-RC
+                PERFORM WRITE-NEW-JOURNAL
+                IF WS-RC NOT = RC-OK
+                   EXIT PARAGRAPH
+                END-IF
+                PERFORM VERIFY-NEW
+                IF WS-RC NOT = RC-OK
+                   EXIT PARAGRAPH
+                END-IF
+             END-IF
+             *> Esegue il commit atomico
+             MOVE WS-NEW-PATH TO WS-P-PATH-A
+             MOVE WS-JRN-PATH TO WS-P-PATH-B
+             MOVE "RINOMINA_COMMIT" TO WS-DIAG-TXT
+             PERFORM DO-RENAME-REPLACE
+             IF WS-RC NOT = RC-OK
+                EXIT PARAGRAPH
+             END-IF
+>>IF TEST-HOOKS IS DEFINED
+             MOVE "C03" TO WS-HK-TAG
+             PERFORM HOOK
+             IF WS-RC NOT = RC-OK
+                EXIT PARAGRAPH
+             END-IF
+>>END-IF
+             MOVE 0 TO WS-CUR
+             MOVE "FSYNC_DIR_COMMIT" TO WS-DIAG-TXT
+             PERFORM DO-FSYNC-DIR
+             IF WS-RC NOT = RC-OK
+                EXIT PARAGRAPH
+             END-IF
+          END-IF
+       END-IF
+    END-IF
+    *> Verifica post-commit (Caso B vs Caso C)
+    PERFORM CHECK-COMMITTED-JOURNAL
+    IF WS-RC = RC-OK
+       MOVE "COMMITTED   " TO TX-STATE
+       PERFORM MANIFEST-WRITE
+       IF WS-RC NOT = RC-OK
+          EXIT PARAGRAPH
+       END-IF
+>>IF TEST-HOOKS IS DEFINED
+       MOVE "C04" TO WS-HK-TAG
+       PERFORM HOOK
+       IF WS-RC NOT = RC-OK
+          EXIT PARAGRAPH
+       END-IF
+>>END-IF
+       PERFORM RECOVER-COMMITTED
+    ELSE
+       *> Caso C: anomalia post-commit -> salva diagnosi e avvia rollback
+       MOVE WS-DIAG(1:60) TO WS-ORIG-DIAG
+       MOVE WS-ORIG-DIAG TO TX-DIAG
+       MOVE "ROLLING_BACK" TO TX-STATE
+       MOVE RC-OK TO WS-RC
+       MOVE SPACES TO WS-DIAG
+       PERFORM MANIFEST-WRITE
+       IF WS-RC NOT = RC-OK
+          EXIT PARAGRAPH
+       END-IF
+       PERFORM RECOVER-ROLLING-BACK
+    END-IF
+    .
+
+*> Verifica esatta di movimenti.dat rispetto a .prerecupero(1..N*171),
+*> TX-VALID-SHA256 e SCAN-JOURNAL = RC-OK.
+CHECK-COMMITTED-JOURNAL.
+    MOVE RC-OK TO WS-RC
+    MOVE WS-JRN-PATH TO WS-P-PATH-A
+    PERFORM CHECK-EXISTS-POSIX
+    IF WS-EXISTS NOT = "S"
+       MOVE "POST_COMMIT_ASSENTE" TO WS-DIAG-TXT
+       PERFORM FAIL-INT0
+       EXIT PARAGRAPH
+    END-IF
+    MOVE WS-JRN-PATH TO WS-P-PATH-A
+    MOVE WS-BAK-PATH TO WS-P-PATH-B
+    MOVE WS-VALID-BYTES TO WS-P-EXPLEN
+    MOVE "POST_COMMIT_CONFRONTO" TO WS-DIAG-TXT
+    PERFORM DO-COMPARE-FILES
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    IF WS-P-EQ NOT = 1
+       MOVE "POST_COMMIT_DIVERSO" TO WS-DIAG-TXT
+       PERFORM FAIL-INT0
+       EXIT PARAGRAPH
+    END-IF
+    MOVE WS-JRN-PATH TO WS-P-PATH-A
+    MOVE -1 TO WS-P-EXPLEN
+    MOVE "POST_COMMIT_SHA256" TO WS-DIAG-TXT
+    PERFORM DO-SHA256-FILE
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    IF WS-P-HEX NOT = WS-VALID-SHA
+       MOVE "POST_COMMIT_SHA_DIVERSO" TO WS-DIAG-TXT
+       PERFORM FAIL-INT0
+       EXIT PARAGRAPH
+    END-IF
+    PERFORM SCAN-JOURNAL
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    IF WS-NREC NOT = WS-REC-N OR WS-LAST-CHK NOT = WS-REC-CHK
+       MOVE "POST_COMMIT_DIVERSO" TO WS-DIAG-TXT
+       PERFORM FAIL-INT0
+    END-IF
+    .
+
+*> ---- Stato COMMITTED ----
+RECOVER-COMMITTED.
+    MOVE WS-BAK-PATH TO WS-P-PATH-A
+    PERFORM CHECK-EXISTS-POSIX
+    IF WS-EXISTS = "E"
+       MOVE "BACKUP_NON_ACCESSIBILE" TO WS-DIAG-TXT
+       PERFORM FAIL-IO0
+       EXIT PARAGRAPH
+    END-IF
+    IF WS-EXISTS = "S"
+       PERFORM CHECK-COMMITTED-JOURNAL
+       IF WS-RC NOT = RC-OK
+          MOVE "POST_COMMIT_ALTERATO" TO WS-DIAG-TXT
+          PERFORM FAIL-INT0
+          EXIT PARAGRAPH
+       END-IF
+       MOVE WS-BAK-PATH TO WS-ARC-SRC
+       MOVE "B" TO WS-ARC-KIND
+       PERFORM ARCHIVE-FILE
+       IF WS-RC NOT = RC-OK
+          *> Commit gia' verificato: lascia backup intatto, chiude manifest
+          PERFORM CLEANUP-TEMPS-AND-MANIFEST
+          MOVE RC-OK TO WS-RC
+          MOVE SPACES TO WS-DIAG
+          MOVE "BACKUP_DA_ARCHIVIARE" TO WS-DIAG
+          PERFORM FILL-STATE
+          MOVE WS-REC-TAIL TO JRS-TAIL-LEN
+          MOVE "RECUPERATO" TO WS-RESULT
+          EXIT PARAGRAPH
+       END-IF
+    ELSE
+       MOVE WS-JRN-PATH TO WS-P-PATH-A
+       MOVE -1 TO WS-P-EXPLEN
+       MOVE "POST_COMMIT_SHA256" TO WS-DIAG-TXT
+       PERFORM DO-SHA256-FILE
+       IF WS-RC NOT = RC-OK
+          EXIT PARAGRAPH
+       END-IF
+       IF WS-P-HEX NOT = WS-VALID-SHA
+          MOVE "POST_COMMIT_ALTERATO" TO WS-DIAG-TXT
+          PERFORM FAIL-INT0
+          EXIT PARAGRAPH
+       END-IF
+       PERFORM SCAN-JOURNAL
+       IF WS-RC NOT = RC-OK
+          OR WS-NREC NOT = WS-REC-N
+          OR WS-LAST-CHK NOT = WS-REC-CHK
+          MOVE "POST_COMMIT_ALTERATO" TO WS-DIAG-TXT
+          PERFORM FAIL-INT0
+          EXIT PARAGRAPH
+       END-IF
+    END-IF
+    PERFORM CLEANUP-TEMPS-AND-MANIFEST
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    PERFORM FILL-STATE
+    MOVE WS-REC-TAIL TO JRS-TAIL-LEN
+    MOVE "RECUPERATO" TO WS-RESULT
+    .
+
+*> ============================================================
+*> ROLLBACK CRASH-SAFE NON DISTRUTTIVO (preserva .prerecupero)
+*> ============================================================
+RECOVER-ROLLING-BACK.
+    PERFORM VERIFY-BACKUP-EXACT
+    IF WS-RC NOT = RC-OK
+       MOVE "ROLLBACK_BACKUP_CORROTTO" TO WS-DIAG-TXT
+       PERFORM FAIL-INT0
+       EXIT PARAGRAPH
+    END-IF
+    *> Idempotenza: movimenti.dat e' gia' identico a .prerecupero?
+    MOVE WS-JRN-PATH TO WS-P-PATH-A
+    PERFORM CHECK-EXISTS-POSIX
+    MOVE 0 TO WS-P-EQ
+    IF WS-EXISTS = "S"
+       MOVE WS-JRN-PATH TO WS-P-PATH-A
+       MOVE WS-BAK-PATH TO WS-P-PATH-B
+       MOVE -1 TO WS-P-EXPLEN
+       MOVE "ROLLBACK_CHECK_ORIG" TO WS-DIAG-TXT
+       PERFORM DO-COMPARE-FILES
+       IF WS-RC NOT = RC-OK
+          EXIT PARAGRAPH
+       END-IF
+    END-IF
+    IF WS-P-EQ NOT = 1
+       *> Carica record validi da .prerecupero
+       MOVE WS-BAK-PATH TO WS-ALT-PATH
+       PERFORM SCAN-ALT
+       IF WS-RC NOT = RC-JOURNAL-PARTIAL
+          MOVE "ROLLBACK_BACKUP_CORROTTO" TO WS-DIAG-TXT
+          PERFORM FAIL-INT0
+          EXIT PARAGRAPH
+       END-IF
+       MOVE RC-OK TO WS-RC
+       PERFORM ROLLBACK-WRITE-TEMP
+       IF WS-RC NOT = RC-OK
+          EXIT PARAGRAPH
+       END-IF
+       PERFORM ROLLBACK-VERIFY-TEMP
+       IF WS-RC NOT = RC-OK
+          EXIT PARAGRAPH
+       END-IF
+>>IF TEST-HOOKS IS DEFINED
+       MOVE "R03" TO WS-HK-TAG
+       PERFORM HOOK
+       IF WS-RC NOT = RC-OK
+          EXIT PARAGRAPH
+       END-IF
+>>END-IF
+       MOVE WS-RBK-PATH TO WS-P-PATH-A
+       MOVE WS-JRN-PATH TO WS-P-PATH-B
+       MOVE "ROLLBACK_RINOMINA" TO WS-DIAG-TXT
+       PERFORM DO-RENAME-REPLACE
+       IF WS-RC NOT = RC-OK
+          EXIT PARAGRAPH
+       END-IF
+>>IF TEST-HOOKS IS DEFINED
+       MOVE "R04" TO WS-HK-TAG
+       PERFORM HOOK
+       IF WS-RC NOT = RC-OK
+          EXIT PARAGRAPH
+       END-IF
+>>END-IF
+       MOVE 0 TO WS-CUR
+       MOVE "FSYNC_DIR_ROLLBACK" TO WS-DIAG-TXT
+       PERFORM DO-FSYNC-DIR
+       IF WS-RC NOT = RC-OK
+          EXIT PARAGRAPH
+       END-IF
+    END-IF
+    *> Verifica finale su movimenti.dat ripristinato
+    MOVE WS-JRN-PATH TO WS-P-PATH-A
+    MOVE WS-BAK-PATH TO WS-P-PATH-B
+    MOVE -1 TO WS-P-EXPLEN
+    MOVE "ROLLBACK_VERIFY_EQ" TO WS-DIAG-TXT
+    PERFORM DO-COMPARE-FILES
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    IF WS-P-EQ NOT = 1
+       MOVE "ROLLBACK_VERIFICA_FALLITA" TO WS-DIAG-TXT
+       PERFORM FAIL-IO0
+       EXIT PARAGRAPH
+    END-IF
+    MOVE WS-JRN-PATH TO WS-P-PATH-A
+    MOVE -1 TO WS-P-EXPLEN
+    MOVE "ROLLBACK_VERIFY_SHA" TO WS-DIAG-TXT
+    PERFORM DO-SHA256-FILE
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    IF WS-P-HEX NOT = WS-ORIG-SHA
+       MOVE "ROLLBACK_VERIFICA_FALLITA" TO WS-DIAG-TXT
+       PERFORM FAIL-IO0
+       EXIT PARAGRAPH
+    END-IF
+    PERFORM SCAN-JOURNAL
+    IF WS-RC NOT = RC-JOURNAL-PARTIAL
+       OR WS-NREC NOT = WS-REC-N
+       OR WS-TAIL-LEN NOT = WS-REC-TAIL
+       OR WS-LAST-CHK NOT = WS-REC-CHK
+       MOVE "ROLLBACK_VERIFICA_FALLITA" TO WS-DIAG-TXT
+       PERFORM FAIL-IO0
+       EXIT PARAGRAPH
+    END-IF
+    MOVE RC-OK TO WS-RC
+    MOVE "ROLLED_BACK " TO TX-STATE
+    PERFORM MANIFEST-WRITE
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    PERFORM RECOVER-ROLLED-BACK
+    .
+
+ROLLBACK-WRITE-TEMP.
+    MOVE WS-RBK-PATH TO WS-APP-PATH
+    OPEN OUTPUT APP-FILE
+    IF WS-FS-APP NOT = "00"
+       MOVE "ROLLBACK_TEMP_APERTURA" TO WS-DIAG-TXT
+       PERFORM FAIL-IO0
+       EXIT PARAGRAPH
+    END-IF
+    PERFORM VARYING WS-J FROM 1 BY 1
+            UNTIL WS-J > WS-REC-N OR WS-RC NOT = RC-OK
+       MOVE JT-REC(WS-J) TO WS-UNIT(1:170)
+       MOVE X"0A" TO WS-UNIT(171:1)
+       WRITE AP-REC FROM WS-UNIT
+       IF WS-FS-APP NOT = "00"
+          MOVE "ROLLBACK_TEMP_SCRITTURA" TO WS-DIAG-TXT
+          MOVE WS-J TO WS-CUR
+          PERFORM FAIL-IO
+       END-IF
+>>IF TEST-HOOKS IS DEFINED
+       IF WS-J = 1
+          MOVE "R01" TO WS-HK-TAG
+          PERFORM HOOK
+       END-IF
+>>END-IF
+    END-PERFORM
+    CLOSE APP-FILE
+    IF WS-RC = RC-OK AND WS-FS-APP NOT = "00"
+       MOVE "ROLLBACK_TEMP_CHIUSURA" TO WS-DIAG-TXT
+       PERFORM FAIL-IO0
+    END-IF
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    MOVE WS-RBK-PATH TO WS-WRB-PATH
+    OPEN EXTEND WRB-FILE
+    IF WS-FS-WRB NOT = "00" AND WS-FS-WRB NOT = "05"
+       MOVE "ROLLBACK_CODA_APERTURA" TO WS-DIAG-TXT
+       PERFORM FAIL-IO0
+       EXIT PARAGRAPH
+    END-IF
+    PERFORM VARYING WS-I2 FROM 1 BY 1
+            UNTIL WS-I2 > WS-REC-TAIL OR WS-RC NOT = RC-OK
+       MOVE WS-FRAG(WS-I2:1) TO WB-REC
+       WRITE WB-REC
+       IF WS-FS-WRB NOT = "00"
+          MOVE "ROLLBACK_CODA_SCRITTURA" TO WS-DIAG-TXT
+          MOVE WS-I2 TO WS-CUR
+          PERFORM FAIL-IO
+       END-IF
+    END-PERFORM
+    CLOSE WRB-FILE
+    IF WS-RC = RC-OK AND WS-FS-WRB NOT = "00"
+       MOVE "ROLLBACK_CODA_CHIUSURA" TO WS-DIAG-TXT
+       PERFORM FAIL-IO0
+    END-IF
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+>>IF TEST-HOOKS IS DEFINED
+    MOVE "R02" TO WS-HK-TAG
+    PERFORM HOOK
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+>>END-IF
+    MOVE WS-RBK-PATH TO WS-P-PATH-A
+    MOVE 0 TO WS-CUR
+    MOVE "FSYNC_ROLLBACK_TEMP" TO WS-DIAG-TXT
+    PERFORM DO-FSYNC-FILE
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    MOVE 0 TO WS-CUR
+    MOVE "FSYNC_DIR_ROLLBACK_TEMP" TO WS-DIAG-TXT
+    PERFORM DO-FSYNC-DIR
+    .
+
+ROLLBACK-VERIFY-TEMP.
+    MOVE WS-RBK-PATH TO WS-P-PATH-A
+    MOVE WS-BAK-PATH TO WS-P-PATH-B
+    MOVE -1 TO WS-P-EXPLEN
+    MOVE "ROLLBACK_TEMP_EQ" TO WS-DIAG-TXT
+    PERFORM DO-COMPARE-FILES
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    IF WS-P-EQ NOT = 1
+       MOVE "ROLLBACK_TEMP_DIVERSO" TO WS-DIAG-TXT
+       PERFORM FAIL-INT0
+       EXIT PARAGRAPH
+    END-IF
+    MOVE WS-RBK-PATH TO WS-P-PATH-A
+    MOVE -1 TO WS-P-EXPLEN
+    MOVE "ROLLBACK_TEMP_SHA" TO WS-DIAG-TXT
+    PERFORM DO-SHA256-FILE
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    IF WS-P-HEX NOT = WS-ORIG-SHA
+       MOVE "ROLLBACK_TEMP_DIVERSO" TO WS-DIAG-TXT
+       PERFORM FAIL-INT0
+    END-IF
+    .
+
+RECOVER-ROLLED-BACK.
+    MOVE WS-JRN-PATH TO WS-P-PATH-A
+    MOVE WS-BAK-PATH TO WS-P-PATH-B
+    MOVE -1 TO WS-P-EXPLEN
+    MOVE "ROLLBACK_CHECK_FINALE" TO WS-DIAG-TXT
+    PERFORM DO-COMPARE-FILES
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    IF WS-P-EQ NOT = 1
+       MOVE "ROLLBACK_VERIFICA_FALLITA" TO WS-DIAG-TXT
+       PERFORM FAIL-IO0
+       EXIT PARAGRAPH
+    END-IF
+    PERFORM CLEANUP-TEMPS-AND-MANIFEST
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    MOVE RC-IO-ERROR TO WS-RC
+    MOVE SPACES TO WS-DIAG
+    STRING "ROLLBACK_OK:" DELIMITED BY SIZE
+           WS-ORIG-DIAG DELIMITED BY "  "
+           INTO WS-DIAG
+    END-STRING
+    .
+
+*> ============================================================
+*> BACKUP, NUOVO GIORNALE E PULIZIA
+*> ============================================================
+PRECHECK-ARCHIVE-SLOTS.
+    MOVE "N" TO WS-BLK-MODE
+    MOVE 1 TO WS-ARC-NEED
+    MOVE WS-BAK-PATH TO WS-P-PATH-A
+    PERFORM CHECK-EXISTS-POSIX
+    IF WS-EXISTS = "E"
+       MOVE "BACKUP_NON_ACCESSIBILE" TO WS-DIAG-TXT
+       PERFORM FAIL-IO0
+       EXIT PARAGRAPH
+    END-IF
+    IF WS-EXISTS = "S"
+       MOVE WS-BAK-PATH TO WS-P-PATH-A
+       MOVE WS-JRN-PATH TO WS-P-PATH-B
+       MOVE -1 TO WS-P-EXPLEN
+       MOVE "BACKUP_CONFRONTO" TO WS-DIAG-TXT
+       PERFORM DO-COMPARE-FILES
+       IF WS-RC NOT = RC-OK
+          EXIT PARAGRAPH
+       END-IF
+       IF WS-P-EQ = 1
+          MOVE "R" TO WS-BLK-MODE
+          MOVE 1 TO WS-ARC-NEED
+       ELSE
+          MOVE "N" TO WS-BLK-MODE
+          MOVE 2 TO WS-ARC-NEED
+       END-IF
+    END-IF
+    MOVE WS-BAK-PATH TO WS-ARC-SRC
+    MOVE "B" TO WS-ARC-KIND
+    PERFORM COUNT-FREE-ARCHIVE-SLOTS
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    IF WS-ARC-FREE < WS-ARC-NEED
+       MOVE "ARCHIVI_BACKUP_ESAURITI" TO WS-DIAG-TXT
+       PERFORM FAIL-IO0
+       EXIT PARAGRAPH
+    END-IF
+    IF WS-ORF-ROTATE = "S"
+       MOVE WS-ORF-PATH TO WS-ARC-SRC
+       MOVE "O" TO WS-ARC-KIND
+       MOVE 1 TO WS-ARC-NEED
+       PERFORM COUNT-FREE-ARCHIVE-SLOTS
+       IF WS-RC NOT = RC-OK
+          EXIT PARAGRAPH
+       END-IF
+       IF WS-ARC-FREE < 1
+          MOVE "ARCHIVI_ORFANO_ESAURITI" TO WS-DIAG-TXT
+          PERFORM FAIL-IO0
+       END-IF
+    END-IF
+    .
+
+COUNT-FREE-ARCHIVE-SLOTS.
+    MOVE 0 TO WS-ARC-FREE
+    COMPUTE WS-PLEN2 =
+        FUNCTION LENGTH(FUNCTION TRIM(WS-ARC-SRC TRAILING))
+    PERFORM VARYING WS-ARC-I FROM 1 BY 1
+            UNTIL WS-ARC-I > 999
+                  OR WS-ARC-FREE >= WS-ARC-NEED
+                  OR WS-RC NOT = RC-OK
+       MOVE WS-ARC-I TO WS-NUM3
+       MOVE SPACES TO WS-ARC-PATH
+       STRING WS-ARC-SRC(1:WS-PLEN2) DELIMITED BY SIZE
+              "." DELIMITED BY SIZE
+              WS-NUM3 DELIMITED BY SIZE
+              INTO WS-ARC-PATH
+       END-STRING
+       MOVE WS-ARC-PATH TO WS-P-PATH-A
+       PERFORM CHECK-EXISTS-POSIX
+       IF WS-EXISTS = "E"
+          MOVE "ARCHIVIO_NON_ACCESSIBILE" TO WS-DIAG-TXT
+          MOVE WS-ARC-I TO WS-CUR
+          PERFORM FAIL-IO
+       ELSE
+          IF WS-EXISTS = "N"
+             ADD 1 TO WS-ARC-FREE
+          END-IF
+       END-IF
+    END-PERFORM
+    .
+
+BACKUP-DECIDE-AND-WRITE.
+    MOVE "N" TO WS-BLK-MODE
+    MOVE WS-BAK-PATH TO WS-P-PATH-A
+    PERFORM CHECK-EXISTS-POSIX
+    IF WS-EXISTS = "E"
+       MOVE "BACKUP_NON_ACCESSIBILE" TO WS-DIAG-TXT
+       PERFORM FAIL-IO0
+       EXIT PARAGRAPH
+    END-IF
+    IF WS-EXISTS = "S"
+       MOVE WS-BAK-PATH TO WS-P-PATH-A
+       MOVE WS-JRN-PATH TO WS-P-PATH-B
+       MOVE -1 TO WS-P-EXPLEN
+       MOVE "BACKUP_CONFRONTO" TO WS-DIAG-TXT
+       PERFORM DO-COMPARE-FILES
+       IF WS-RC NOT = RC-OK
+          EXIT PARAGRAPH
+       END-IF
+       IF WS-P-EQ = 1
+          MOVE "R" TO WS-BLK-MODE
+          PERFORM VERIFY-BACKUP-EXACT
+          EXIT PARAGRAPH
+       ELSE
+          MOVE WS-BAK-PATH TO WS-ARC-SRC
+          MOVE "B" TO WS-ARC-KIND
+          PERFORM ARCHIVE-FILE
+          IF WS-RC NOT = RC-OK
+             EXIT PARAGRAPH
+          END-IF
+       END-IF
+    END-IF
+    PERFORM BACKUP-WRITE
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    PERFORM VERIFY-BACKUP-EXACT
+>>IF TEST-HOOKS IS DEFINED
+    IF WS-RC = RC-OK
+       MOVE "B05" TO WS-HK-TAG
+       PERFORM HOOK
+    END-IF
+>>END-IF
+    .
+
+BACKUP-WRITE.
+    MOVE WS-BAK-PATH TO WS-P-PATH-A
+    PERFORM CHECK-EXISTS-POSIX
+    IF WS-EXISTS NOT = "N"
+       MOVE "BACKUP_ESISTENTE" TO WS-DIAG-TXT
+       PERFORM FAIL-IO0
+       EXIT PARAGRAPH
+    END-IF
+    MOVE WS-BAK-PATH TO WS-APP-PATH
+    OPEN OUTPUT APP-FILE
+    IF WS-FS-APP NOT = "00"
+       MOVE "BACKUP_APERTURA" TO WS-DIAG-TXT
+       PERFORM FAIL-IO0
+       EXIT PARAGRAPH
+    END-IF
+    PERFORM VARYING WS-J FROM 1 BY 1
+            UNTIL WS-J > WS-REC-N OR WS-RC NOT = RC-OK
+       MOVE JT-REC(WS-J) TO WS-UNIT(1:170)
+       MOVE X"0A" TO WS-UNIT(171:1)
+       WRITE AP-REC FROM WS-UNIT
+       IF WS-FS-APP NOT = "00"
+          MOVE "BACKUP_SCRITTURA" TO WS-DIAG-TXT
+          MOVE WS-J TO WS-CUR
+          PERFORM FAIL-IO
+       END-IF
+>>IF TEST-HOOKS IS DEFINED
+       IF WS-J = 1
+          MOVE "B03" TO WS-HK-TAG
+          PERFORM HOOK
+       END-IF
+>>END-IF
+    END-PERFORM
+    CLOSE APP-FILE
+    IF WS-RC = RC-OK AND WS-FS-APP NOT = "00"
+       MOVE "BACKUP_CHIUSURA" TO WS-DIAG-TXT
+       PERFORM FAIL-IO0
+    END-IF
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    MOVE WS-BAK-PATH TO WS-WRB-PATH
+    OPEN EXTEND WRB-FILE
+    IF WS-FS-WRB NOT = "00" AND WS-FS-WRB NOT = "05"
+       MOVE "BACKUP_CODA_APERTURA" TO WS-DIAG-TXT
+       PERFORM FAIL-IO0
+       EXIT PARAGRAPH
+    END-IF
+    PERFORM VARYING WS-I2 FROM 1 BY 1
+            UNTIL WS-I2 > WS-REC-TAIL OR WS-RC NOT = RC-OK
+       MOVE WS-FRAG(WS-I2:1) TO WB-REC
+       WRITE WB-REC
+       IF WS-FS-WRB NOT = "00"
+          MOVE "BACKUP_CODA_SCRITTURA" TO WS-DIAG-TXT
+          MOVE WS-I2 TO WS-CUR
+          PERFORM FAIL-IO
+       END-IF
+    END-PERFORM
+    CLOSE WRB-FILE
+    IF WS-RC = RC-OK AND WS-FS-WRB NOT = "00"
+       MOVE "BACKUP_CODA_CHIUSURA" TO WS-DIAG-TXT
+       PERFORM FAIL-IO0
+    END-IF
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+>>IF TEST-HOOKS IS DEFINED
+    MOVE "B04" TO WS-HK-TAG
+    PERFORM HOOK
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+>>END-IF
+    MOVE WS-BAK-PATH TO WS-P-PATH-A
+    MOVE 0 TO WS-CUR
+    MOVE "FSYNC_BACKUP" TO WS-DIAG-TXT
+    PERFORM DO-FSYNC-FILE
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    MOVE 0 TO WS-CUR
+    MOVE "FSYNC_DIR_BACKUP" TO WS-DIAG-TXT
+    PERFORM DO-FSYNC-DIR
+    .
+
+VERIFY-BACKUP-EXACT.
+    MOVE WS-BAK-PATH TO WS-P-PATH-A
+    MOVE -1 TO WS-P-EXPLEN
+    MOVE "BACKUP_SHA256" TO WS-DIAG-TXT
+    PERFORM DO-SHA256-FILE
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    IF WS-P-HEX NOT = WS-ORIG-SHA
+       MOVE "BACKUP_VERIFICA_FALLITA" TO WS-DIAG-TXT
+       PERFORM FAIL-INT0
+       EXIT PARAGRAPH
+    END-IF
+    MOVE WS-BAK-PATH TO WS-ALT-PATH
+    PERFORM SCAN-ALT
+    IF WS-RC NOT = RC-JOURNAL-PARTIAL
+       OR WS-NREC NOT = WS-REC-N
+       OR WS-TAIL-LEN NOT = WS-REC-TAIL
+       OR WS-LAST-CHK NOT = WS-REC-CHK
+       MOVE "BACKUP_VERIFICA_FALLITA" TO WS-DIAG-TXT
+       PERFORM FAIL-INT0
+       EXIT PARAGRAPH
+    END-IF
+    MOVE RC-OK TO WS-RC
+    MOVE SPACES TO WS-DIAG
+    .
+
+RESCAN-ORIGINAL.
+    PERFORM SCAN-JOURNAL
+    IF WS-RC = RC-JOURNAL-PARTIAL
+       AND WS-NREC = WS-REC-N
+       AND WS-TAIL-LEN = WS-REC-TAIL
+       AND WS-LAST-CHK = WS-REC-CHK
+       MOVE RC-OK TO WS-RC
+       MOVE SPACES TO WS-DIAG
+    ELSE
+       IF WS-RC = RC-OK OR WS-RC = RC-JOURNAL-PARTIAL
+          MOVE "ORIGINALE_CAMBIATO" TO WS-DIAG-TXT
+          PERFORM FAIL-INT0
+       END-IF
+    END-IF
+    .
+
+SCAN-ALT.
+    MOVE WS-JRN-PATH TO WS-SAVE-PATH
+    MOVE WS-ALT-PATH TO WS-JRN-PATH
+    MOVE "S" TO WS-REQUIRE-FILE
+    PERFORM SCAN-JOURNAL
+    MOVE "N" TO WS-REQUIRE-FILE
+    MOVE WS-SAVE-PATH TO WS-JRN-PATH
+    MOVE "N" TO WS-JRN-ABSENT
+    .
+
+WRITE-NEW-JOURNAL.
+    MOVE WS-NEW-PATH TO WS-APP-PATH
+    OPEN OUTPUT APP-FILE
+    IF WS-FS-APP NOT = "00"
+       MOVE "NUOVO_APERTURA" TO WS-DIAG-TXT
+       PERFORM FAIL-IO0
+       EXIT PARAGRAPH
+    END-IF
+    PERFORM VARYING WS-J FROM 1 BY 1
+            UNTIL WS-J > WS-REC-N OR WS-RC NOT = RC-OK
+       MOVE JT-REC(WS-J) TO WS-UNIT(1:170)
+       MOVE X"0A" TO WS-UNIT(171:1)
+       WRITE AP-REC FROM WS-UNIT
+       IF WS-FS-APP NOT = "00"
+          MOVE "NUOVO_SCRITTURA" TO WS-DIAG-TXT
+          MOVE WS-J TO WS-CUR
+          PERFORM FAIL-IO
+       END-IF
+>>IF TEST-HOOKS IS DEFINED
+       IF WS-J = 1
+          MOVE "N01" TO WS-HK-TAG
+          PERFORM HOOK
+       END-IF
+>>END-IF
+    END-PERFORM
+    CLOSE APP-FILE
+    IF WS-RC = RC-OK AND WS-FS-APP NOT = "00"
+       MOVE "NUOVO_CHIUSURA" TO WS-DIAG-TXT
+       PERFORM FAIL-IO0
+    END-IF
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+>>IF TEST-HOOKS IS DEFINED
+    MOVE "N02" TO WS-HK-TAG
+    PERFORM HOOK
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+>>END-IF
+    MOVE WS-NEW-PATH TO WS-P-PATH-A
+    MOVE 0 TO WS-CUR
+    MOVE "FSYNC_NUOVO" TO WS-DIAG-TXT
+    PERFORM DO-FSYNC-FILE
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    MOVE 0 TO WS-CUR
+    MOVE "FSYNC_DIR_NUOVO" TO WS-DIAG-TXT
+    PERFORM DO-FSYNC-DIR
+    .
+
+VERIFY-NEW.
+    MOVE WS-NEW-PATH TO WS-P-PATH-A
+    MOVE WS-BAK-PATH TO WS-P-PATH-B
+    MOVE WS-VALID-BYTES TO WS-P-EXPLEN
+    MOVE "NUOVO_CONFRONTO" TO WS-DIAG-TXT
+    PERFORM DO-COMPARE-FILES
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    IF WS-P-EQ NOT = 1
+       MOVE "NUOVO_GIORNALE_DIVERSO" TO WS-DIAG-TXT
+       PERFORM FAIL-INT0
+       EXIT PARAGRAPH
+    END-IF
+    MOVE WS-NEW-PATH TO WS-P-PATH-A
+    MOVE -1 TO WS-P-EXPLEN
+    MOVE "NUOVO_SHA256" TO WS-DIAG-TXT
+    PERFORM DO-SHA256-FILE
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    IF WS-P-HEX NOT = WS-VALID-SHA
+       MOVE "NUOVO_GIORNALE_DIVERSO" TO WS-DIAG-TXT
+       PERFORM FAIL-INT0
+       EXIT PARAGRAPH
+    END-IF
+    MOVE WS-NEW-PATH TO WS-ALT-PATH
+    PERFORM SCAN-ALT
+    IF WS-RC = RC-OK
+       IF WS-NREC NOT = WS-REC-N OR WS-LAST-CHK NOT = WS-REC-CHK
+          MOVE "NUOVO_GIORNALE_DIVERSO" TO WS-DIAG-TXT
+          PERFORM FAIL-INT0
+       END-IF
+    END-IF
+>>IF TEST-HOOKS IS DEFINED
+    IF WS-RC = RC-OK
+       MOVE "N03" TO WS-HK-TAG
+       PERFORM HOOK
+    END-IF
+>>END-IF
+    .
+
+CLEANUP-TEMPS-AND-MANIFEST.
+    MOVE WS-NEW-PATH TO WS-P-PATH-A
+    PERFORM UNLINK-IF-EXISTS
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    MOVE WS-ORT-PATH TO WS-P-PATH-A
+    PERFORM UNLINK-IF-EXISTS
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    MOVE WS-RBK-PATH TO WS-P-PATH-A
+    PERFORM UNLINK-IF-EXISTS
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    MOVE WS-TXT-PATH TO WS-P-PATH-A
+    PERFORM UNLINK-IF-EXISTS
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+>>IF TEST-HOOKS IS DEFINED
+    MOVE "T01" TO WS-HK-TAG
+    PERFORM HOOK
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+>>END-IF
+    MOVE WS-TX-PATH TO WS-P-PATH-A
+    PERFORM UNLINK-IF-EXISTS
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+>>IF TEST-HOOKS IS DEFINED
+    MOVE "T02" TO WS-HK-TAG
+    PERFORM HOOK
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+>>END-IF
+    MOVE 0 TO WS-CUR
+    MOVE "FSYNC_DIR_CLEANUP" TO WS-DIAG-TXT
+    PERFORM DO-FSYNC-DIR
+    .
+
+UNLINK-IF-EXISTS.
+    PERFORM COMPUTE-PATH-LEN-A
+    CALL "MAG_UNLINK" USING BY REFERENCE WS-P-PATH-A
+                            BY REFERENCE WS-P-LEN-A
+                            BY REFERENCE WS-P-RC
+                            BY REFERENCE WS-P-ERRNO
+    IF WS-P-RC NOT = 0 AND WS-P-RC NOT = 5
+       MOVE RC-IO-ERROR TO WS-FAIL-RC
+       MOVE "RIMOZIONE_TEMP_FALLITA" TO WS-DIAG-TXT
+       MOVE 0 TO WS-CUR
+       PERFORM FAIL-POSIX
+    END-IF
+    .
+
+*> ============================================================
+*> ARCHIVIAZIONE IMMUTABILE (.001..999) CON RENAME_NOREPLACE
+*> ============================================================
+ARCHIVE-FILE.
+    MOVE RC-OK TO WS-RC
+    COMPUTE WS-PLEN2 =
+        FUNCTION LENGTH(FUNCTION TRIM(WS-ARC-SRC TRAILING))
+    MOVE "N" TO WS-ARC-FOUND
+    MOVE 0 TO WS-ARC-N
+    PERFORM VARYING WS-ARC-I FROM 1 BY 1
+            UNTIL WS-ARC-I > 999
+                  OR WS-ARC-FOUND = "S"
+                  OR WS-RC NOT = RC-OK
+       MOVE WS-ARC-I TO WS-NUM3
+       MOVE SPACES TO WS-ARC-PATH
+       STRING WS-ARC-SRC(1:WS-PLEN2) DELIMITED BY SIZE
+              "." DELIMITED BY SIZE
+              WS-NUM3 DELIMITED BY SIZE
+              INTO WS-ARC-PATH
+       END-STRING
+       MOVE WS-ARC-PATH TO WS-P-PATH-A
+       PERFORM CHECK-EXISTS-POSIX
+       IF WS-EXISTS = "E"
+          MOVE "ARCHIVIO_NON_ACCESSIBILE" TO WS-DIAG-TXT
+          MOVE WS-ARC-I TO WS-CUR
+          PERFORM FAIL-IO
+       ELSE
+          IF WS-EXISTS = "N"
+             MOVE WS-ARC-SRC TO WS-P-PATH-A
+             MOVE WS-ARC-PATH TO WS-P-PATH-B
+             PERFORM COMPUTE-PATH-LEN-A
+             PERFORM COMPUTE-PATH-LEN-B
+             CALL "MAG_RENAME_NOREPLACE" USING BY REFERENCE WS-P-PATH-A
+                                               BY REFERENCE WS-P-LEN-A
+                                               BY REFERENCE WS-P-PATH-B
+                                               BY REFERENCE WS-P-LEN-B
+                                               BY REFERENCE WS-P-RC
+                                               BY REFERENCE WS-P-ERRNO
+             EVALUATE WS-P-RC
+                WHEN 0
+                   MOVE "S" TO WS-ARC-FOUND
+                   MOVE WS-ARC-I TO WS-ARC-N
+                WHEN 6
+                   CONTINUE
+                WHEN OTHER
+                   MOVE RC-IO-ERROR TO WS-FAIL-RC
+                   MOVE "ARCHIVIAZIONE_FALLITA" TO WS-DIAG-TXT
+                   MOVE WS-ARC-I TO WS-CUR
+                   PERFORM FAIL-POSIX
+             END-EVALUATE
+          END-IF
+       END-IF
+    END-PERFORM
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    IF WS-ARC-FOUND NOT = "S"
+       IF WS-ARC-KIND = "O"
+          MOVE "ARCHIVI_ORFANO_ESAURITI" TO WS-DIAG-TXT
+       ELSE
+          MOVE "ARCHIVI_BACKUP_ESAURITI" TO WS-DIAG-TXT
+       END-IF
+       PERFORM FAIL-IO0
+       EXIT PARAGRAPH
+    END-IF
+>>IF TEST-HOOKS IS DEFINED
+    IF WS-ARC-KIND = "O"
+       MOVE "O03" TO WS-HK-TAG
+    ELSE
+       MOVE "B02" TO WS-HK-TAG
+    END-IF
+    PERFORM HOOK
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+>>END-IF
+    MOVE WS-ARC-N TO WS-CUR
+    MOVE "FSYNC_DIR_ARCHIVIO" TO WS-DIAG-TXT
+    PERFORM DO-FSYNC-DIR
+    IF WS-RC = RC-OK
+       MOVE WS-ARC-N TO WS-NUM3
+       MOVE SPACES TO WS-DIAG
+       STRING "BACKUP=" DELIMITED BY SIZE
+              WS-NUM3 DELIMITED BY SIZE
+              INTO WS-DIAG
+       END-STRING
+    END-IF
+    .
+
+*> ============================================================
+*> MANIFEST BINARIO 416 BYTE: LETTURA, SCRITTURA, CHECKSUM
+*> ============================================================
+COMPUTE-TX-CHECKSUM.
+    MOVE 5381 TO WS-TX-CHK-ACC
+    PERFORM VARYING WS-I2 FROM 1 BY 1 UNTIL WS-I2 > 405
+       COMPUTE WS-TX-BYTE-VAL =
+           FUNCTION ORD(WS-TX-BUF(WS-I2:1)) - 1
+       COMPUTE WS-TX-CHK-ACC =
+           FUNCTION MOD(WS-TX-CHK-ACC * 257 + WS-TX-BYTE-VAL,
+                        4294967291)
+    END-PERFORM
+    MOVE WS-TX-CHK-ACC TO WS-TX-CHK-EXP
+    .
+
+MANIFEST-WRITE.
+    PERFORM COMPUTE-TX-CHECKSUM
+    MOVE WS-TX-CHK-EXP TO TX-CHK
+    MOVE WS-TXT-PATH TO WS-WRB-PATH
+    OPEN OUTPUT WRB-FILE
+    IF WS-FS-WRB NOT = "00"
+       MOVE "MANIFEST_TEMP_APERTURA" TO WS-DIAG-TXT
+       PERFORM FAIL-IO0
+       EXIT PARAGRAPH
+    END-IF
+    PERFORM VARYING WS-I2 FROM 1 BY 1
+            UNTIL WS-I2 > 416 OR WS-RC NOT = RC-OK
+       MOVE WS-TX-BUF(WS-I2:1) TO WB-REC
+       WRITE WB-REC
+       IF WS-FS-WRB NOT = "00"
+          MOVE "MANIFEST_TEMP_SCRITTURA" TO WS-DIAG-TXT
+          MOVE WS-I2 TO WS-CUR
+          PERFORM FAIL-IO
+       END-IF
+>>IF TEST-HOOKS IS DEFINED
+       IF WS-I2 = 200
+          MOVE "M01" TO WS-HK-TAG
+          PERFORM HOOK
+       END-IF
+>>END-IF
+    END-PERFORM
+    CLOSE WRB-FILE
+    IF WS-RC = RC-OK AND WS-FS-WRB NOT = "00"
+       MOVE "MANIFEST_TEMP_CHIUSURA" TO WS-DIAG-TXT
+       PERFORM FAIL-IO0
+    END-IF
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+>>IF TEST-HOOKS IS DEFINED
+    MOVE "M02" TO WS-HK-TAG
+    PERFORM HOOK
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+>>END-IF
+    MOVE WS-TXT-PATH TO WS-P-PATH-A
+    MOVE 0 TO WS-CUR
+    MOVE "FSYNC_MANIFEST_TEMP" TO WS-DIAG-TXT
+    PERFORM DO-FSYNC-FILE
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    *> Rilegge e verifica byte-per-byte il temporaneo (416 byte)
+    MOVE WS-TXT-PATH TO WS-RDB-PATH
+    PERFORM READ-FILE
+    IF WS-EXISTS NOT = "S" OR WS-IO-OVF = "S" OR WS-IOLEN NOT = 416
+       MOVE "MANIFEST_TEMP_VERIFICA" TO WS-DIAG-TXT
+       PERFORM FAIL-INT0
+       EXIT PARAGRAPH
+    END-IF
+    MOVE WS-IOBUF(1:416) TO WS-TX-TMP-BUF
+    IF WS-TX-TMP-BUF NOT = WS-TX-BUF
+       MOVE "MANIFEST_TEMP_DIVERSO" TO WS-DIAG-TXT
+       PERFORM FAIL-INT0
+       EXIT PARAGRAPH
+    END-IF
+    MOVE WS-TXT-PATH TO WS-P-PATH-A
+    MOVE WS-TX-PATH TO WS-P-PATH-B
+    MOVE "RINOMINA_MANIFEST" TO WS-DIAG-TXT
+    PERFORM DO-RENAME-REPLACE
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+>>IF TEST-HOOKS IS DEFINED
+    MOVE "M03" TO WS-HK-TAG
+    PERFORM HOOK
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+>>END-IF
+    MOVE 0 TO WS-CUR
+    MOVE "FSYNC_DIR_MANIFEST" TO WS-DIAG-TXT
+    PERFORM DO-FSYNC-DIR
+    .
+
+MANIFEST-LOAD.
+    MOVE "N" TO WS-TX-PRESENT
+    MOVE WS-TX-PATH TO WS-P-PATH-A
+    PERFORM CHECK-EXISTS-POSIX
+    IF WS-EXISTS = "N"
+       EXIT PARAGRAPH
+    END-IF
+    IF WS-EXISTS = "E"
+       MOVE "MANIFEST_NON_ACCESSIBILE" TO WS-DIAG-TXT
+       PERFORM FAIL-IO0
+       EXIT PARAGRAPH
+    END-IF
+    MOVE WS-TX-PATH TO WS-RDB-PATH
+    PERFORM READ-FILE
+    IF WS-EXISTS NOT = "S"
+       MOVE "MANIFEST_LETTURA" TO WS-DIAG-TXT
+       PERFORM FAIL-IO0
+       EXIT PARAGRAPH
+    END-IF
+    IF WS-IO-OVF = "S" OR WS-IOLEN NOT = 416
+       MOVE "MANIFEST_CORROTTO" TO WS-DIAG-TXT
+       PERFORM FAIL-INT0
+       EXIT PARAGRAPH
+    END-IF
+    MOVE WS-IOBUF(1:416) TO WS-TX-BUF
+    PERFORM VALIDATE-TX-BUF
+    IF WS-TX-VALID NOT = "S"
+       MOVE "MANIFEST_CORROTTO" TO WS-DIAG-TXT
+       PERFORM FAIL-INT0
+       EXIT PARAGRAPH
+    END-IF
+    MOVE "S" TO WS-TX-PRESENT
+    .
+
+VALIDATE-TX-BUF.
+    MOVE "N" TO WS-TX-VALID
+    IF TX-MAGIC NOT = "#MAGRTX2" OR TX-END NOT = "#"
+       EXIT PARAGRAPH
+    END-IF
+    IF TX-STATE NOT = "PREPARING   "
+       AND TX-STATE NOT = "PREPARED    "
+       AND TX-STATE NOT = "COMMITTING  "
+       AND TX-STATE NOT = "COMMITTED   "
+       AND TX-STATE NOT = "ROLLING_BACK"
+       AND TX-STATE NOT = "ROLLED_BACK "
+       EXIT PARAGRAPH
+    END-IF
+    *> Verifica cifre sui campi numerici (escluso TX-FRAG raw 43..212)
+    MOVE "S" TO WS-CLASS-OK
+    PERFORM VARYING WS-I2 FROM 21 BY 1
+            UNTIL WS-I2 > 42 OR WS-CLASS-OK = "N"
+       MOVE WS-TX-BUF(WS-I2:1) TO WS-CH
+       PERFORM TEST-DIGIT
+    END-PERFORM
+    PERFORM VARYING WS-I2 FROM 213 BY 1
+            UNTIL WS-I2 > 340 OR WS-CLASS-OK = "N"
+       MOVE WS-TX-BUF(WS-I2:1) TO WS-CH
+       PERFORM TEST-HEX-LOWER
+    END-PERFORM
+    PERFORM VARYING WS-I2 FROM 343 BY 1
+            UNTIL WS-I2 > 345 OR WS-CLASS-OK = "N"
+       MOVE WS-TX-BUF(WS-I2:1) TO WS-CH
+       PERFORM TEST-DIGIT
+    END-PERFORM
+    PERFORM VARYING WS-I2 FROM 346 BY 1
+            UNTIL WS-I2 > 405 OR WS-CLASS-OK = "N"
+       MOVE WS-TX-BUF(WS-I2:1) TO WS-CH
+       PERFORM TEST-PRINT
+    END-PERFORM
+    PERFORM VARYING WS-I2 FROM 406 BY 1
+            UNTIL WS-I2 > 415 OR WS-CLASS-OK = "N"
+       MOVE WS-TX-BUF(WS-I2:1) TO WS-CH
+       PERFORM TEST-DIGIT
+    END-PERFORM
+    IF WS-CLASS-OK = "N"
+       EXIT PARAGRAPH
+    END-IF
+    IF TX-BAK-MODE NOT = "N" AND TX-BAK-MODE NOT = "R"
+       EXIT PARAGRAPH
+    END-IF
+    IF TX-ORF-DONE NOT = "N" AND TX-ORF-DONE NOT = "S"
+       EXIT PARAGRAPH
+    END-IF
+    IF TX-TAIL-LEN < 1 OR TX-TAIL-LEN > 170
+       EXIT PARAGRAPH
+    END-IF
+    PERFORM COMPUTE-TX-CHECKSUM
+    IF TX-CHK NOT = WS-TX-CHK-EXP
+       EXIT PARAGRAPH
+    END-IF
+    MOVE "S" TO WS-TX-VALID
+    .
+
+*> ============================================================
+*> ARCHIVIO ORFANI (.orfano + .orfano.001..999)
+*> Identificazione esatta byte-per-byte dell'intero blocco.
+*> ============================================================
+BUILD-NEW-BLOCK.
+    MOVE SPACES TO WS-NEWBLK
+    MOVE 1 TO WS-PTR
+    COMPUTE WS-NUM9 = WS-REC-N + 1
+    COMPUTE WS-NUM12 = WS-REC-N * 171
+    MOVE WS-REC-TAIL TO WS-NUM3
+    STRING LIT-HDR-A DELIMITED BY SIZE
+           WS-NUM9 DELIMITED BY SIZE
+           LIT-HDR-B DELIMITED BY SIZE
+           WS-NUM12 DELIMITED BY SIZE
+           LIT-HDR-C DELIMITED BY SIZE
+           WS-NUM3 DELIMITED BY SIZE
+           X"0A" DELIMITED BY SIZE
+           WS-FRAG(1:WS-REC-TAIL) DELIMITED BY SIZE
+           WS-TRL DELIMITED BY SIZE
+           INTO WS-NEWBLK WITH POINTER WS-PTR
+    END-STRING
+    COMPUTE WS-NB-LEN = WS-PTR - 1
+    .
+
+*> Analizza .orfano attivo e, se non trovato, tutti gli .orfano.001..999
+ORPHAN-FIND-EXISTING.
+    MOVE "N" TO WS-ORF-ROTATE
+    PERFORM BUILD-NEW-BLOCK
+    MOVE WS-ORF-PATH TO WS-RDB-PATH
+    PERFORM READ-FILE
+    IF WS-EXISTS = "E"
+       MOVE "ORFANO_LETTURA" TO WS-DIAG-TXT
+       PERFORM FAIL-IO0
+       EXIT PARAGRAPH
+    END-IF
+    IF WS-IO-OVF = "S"
+       MOVE "ORFANO_TROPPO_GRANDE" TO WS-DIAG-TXT
+       PERFORM FAIL-IO0
+       EXIT PARAGRAPH
+    END-IF
+    MOVE WS-IOLEN TO WS-OLD-LEN
+    MOVE WS-IOLEN TO WS-PBLEN
+    IF WS-OLD-LEN > 0
+       MOVE WS-IOBUF(1:WS-OLD-LEN) TO WS-OBUF-OLD(1:WS-OLD-LEN)
+       MOVE WS-IOBUF(1:WS-OLD-LEN) TO WS-PBUF(1:WS-OLD-LEN)
+    END-IF
+    PERFORM PARSE-ORPHAN
+    MOVE WS-VALID-LEN TO WS-O-VALID
+    MOVE WS-PARSE-KIND TO WS-O-KIND
+    MOVE WS-HAVE-BLOCK TO WS-O-HAVE
+    MOVE WS-REMAIN-LEN TO WS-O-REMAIN
+    IF WS-O-KIND = "X"
+       MOVE RC-INTEGRITY TO WS-FAIL-RC
+       MOVE "ORFANO_CORROTTO" TO WS-DIAG-TXT
+       COMPUTE WS-NUM9 = WS-O-VALID + 1
+       PERFORM FAIL-WITH
+       EXIT PARAGRAPH
+    END-IF
+    *> Se non trovato in .orfano attivo, cerca in .orfano.001..999
+    IF WS-O-HAVE = "N"
+       COMPUTE WS-PLEN2 =
+           FUNCTION LENGTH(FUNCTION TRIM(WS-ORF-PATH TRAILING))
+       PERFORM VARYING WS-ARC-I FROM 1 BY 1
+               UNTIL WS-ARC-I > 999
+                     OR WS-O-HAVE = "S"
+                     OR WS-RC NOT = RC-OK
+          MOVE WS-ARC-I TO WS-NUM3
+          MOVE SPACES TO WS-ARC-PATH
+          STRING WS-ORF-PATH(1:WS-PLEN2) DELIMITED BY SIZE
+                 "." DELIMITED BY SIZE
+                 WS-NUM3 DELIMITED BY SIZE
+                 INTO WS-ARC-PATH
+          END-STRING
+          MOVE WS-ARC-PATH TO WS-P-PATH-A
+          PERFORM CHECK-EXISTS-POSIX
+          IF WS-EXISTS = "E"
+             MOVE "ORFANO_ARCHIVIO_NON_ACCESSIBILE" TO WS-DIAG-TXT
+             MOVE WS-ARC-I TO WS-CUR
+             PERFORM FAIL-IO
+          ELSE
+             IF WS-EXISTS = "S"
+                MOVE WS-ARC-PATH TO WS-RDB-PATH
+                PERFORM READ-FILE
+                IF WS-EXISTS NOT = "S" OR WS-IO-OVF = "S"
+                   MOVE "ORFANO_ARCHIVIO_LETTURA" TO WS-DIAG-TXT
+                   MOVE WS-ARC-I TO WS-CUR
+                   PERFORM FAIL-IO
+                ELSE
+                   MOVE WS-IOLEN TO WS-PBLEN
+                   IF WS-PBLEN > 0
+                      MOVE WS-IOBUF(1:WS-PBLEN) TO WS-PBUF(1:WS-PBLEN)
+                   END-IF
+                   PERFORM PARSE-ORPHAN
+                   IF WS-PARSE-KIND NOT = "V"
+                      MOVE "ORFANO_ARCHIVIO_CORROTTO" TO WS-DIAG-TXT
+                      MOVE WS-ARC-I TO WS-CUR
+                      PERFORM FAIL-INT
+                   ELSE
+                      IF WS-HAVE-BLOCK = "S"
+                         MOVE "S" TO WS-O-HAVE
+                      END-IF
+                   END-IF
+                END-IF
+             END-IF
+          END-IF
+       END-PERFORM
+    END-IF
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    *> Calcola se serve rotazione di .orfano attivo (> 32768 byte)
+    MOVE WS-O-VALID TO WS-NEED
+    IF WS-O-KIND = "P"
+       ADD 24 TO WS-NEED
+       ADD WS-O-REMAIN TO WS-NEED
+       ADD 7 TO WS-NEED
+    END-IF
+    IF WS-O-HAVE = "N"
+       ADD WS-NB-LEN TO WS-NEED
+    END-IF
+    IF WS-NEED > 32768
+       IF WS-O-KIND = "P"
+          *> Non ruota un .orfano troncato prima di incapsularlo
+          MOVE "ORFANO_CAPACITA" TO WS-DIAG-TXT
+          PERFORM FAIL-IO0
+       ELSE
+          MOVE "S" TO WS-ORF-ROTATE
+       END-IF
+    END-IF
+    .
+
+ORPHAN-PREPARE-AND-COMMIT.
+    MOVE "N" TO WS-ORF-CHANGED
+    MOVE 0 TO WS-NEW-LEN
+    IF WS-ORF-ROTATE = "N"
+       IF WS-O-VALID > 0
+          MOVE WS-OBUF-OLD(1:WS-O-VALID) TO WS-OBUF-NEW(1:WS-O-VALID)
+          MOVE WS-O-VALID TO WS-NEW-LEN
+       END-IF
+       IF WS-O-KIND = "P"
+          MOVE WS-O-REMAIN TO WS-NUM9
+          MOVE SPACES TO WS-QHDR
+          STRING LIT-QUA-A DELIMITED BY SIZE
+                 WS-NUM9 DELIMITED BY SIZE
+                 X"0A" DELIMITED BY SIZE
+                 INTO WS-QHDR
+          END-STRING
+          MOVE WS-QHDR TO WS-OBUF-NEW(WS-NEW-LEN + 1:24)
+          ADD 24 TO WS-NEW-LEN
+          COMPUTE WS-IDX = WS-O-VALID + 1
+          MOVE WS-OBUF-OLD(WS-IDX:WS-O-REMAIN)
+               TO WS-OBUF-NEW(WS-NEW-LEN + 1:WS-O-REMAIN)
+          ADD WS-O-REMAIN TO WS-NEW-LEN
+          MOVE WS-TRL TO WS-OBUF-NEW(WS-NEW-LEN + 1:7)
+          ADD 7 TO WS-NEW-LEN
+          MOVE "S" TO WS-ORF-CHANGED
+       END-IF
+    END-IF
+    IF WS-O-HAVE = "N"
+       MOVE WS-NEWBLK(1:WS-NB-LEN)
+            TO WS-OBUF-NEW(WS-NEW-LEN + 1:WS-NB-LEN)
+       ADD WS-NB-LEN TO WS-NEW-LEN
+       MOVE "S" TO WS-ORF-CHANGED
+    END-IF
+    IF WS-ORF-CHANGED = "N"
+       EXIT PARAGRAPH
+    END-IF
+    PERFORM ORPHAN-WRITE-TEMP
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    PERFORM ORPHAN-VERIFY-TEMP
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    IF WS-ORF-ROTATE = "S"
+       MOVE WS-ORF-PATH TO WS-ARC-SRC
+       MOVE "O" TO WS-ARC-KIND
+       PERFORM ARCHIVE-FILE
+       IF WS-RC NOT = RC-OK
+          EXIT PARAGRAPH
+       END-IF
+       MOVE WS-ARC-N TO TX-ORF-ROT
+>>IF TEST-HOOKS IS DEFINED
+       MOVE "O04" TO WS-HK-TAG
+       PERFORM HOOK
+       IF WS-RC NOT = RC-OK
+          EXIT PARAGRAPH
+       END-IF
+>>END-IF
+    END-IF
+    MOVE WS-ORT-PATH TO WS-P-PATH-A
+    MOVE WS-ORF-PATH TO WS-P-PATH-B
+    MOVE "ORFANO_RINOMINA_FALLITA" TO WS-DIAG-TXT
+    PERFORM DO-RENAME-REPLACE
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+>>IF TEST-HOOKS IS DEFINED
+    MOVE "O05" TO WS-HK-TAG
+    PERFORM HOOK
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+>>END-IF
+    MOVE 0 TO WS-CUR
+    MOVE "FSYNC_DIR_ORFANO" TO WS-DIAG-TXT
+    PERFORM DO-FSYNC-DIR
+    .
+
+ORPHAN-WRITE-TEMP.
+    MOVE WS-ORT-PATH TO WS-WRB-PATH
+    OPEN OUTPUT WRB-FILE
+    IF WS-FS-WRB NOT = "00"
+       MOVE "ORFANO_TEMP_APERTURA" TO WS-DIAG-TXT
+       PERFORM FAIL-IO0
+       EXIT PARAGRAPH
+    END-IF
+    PERFORM VARYING WS-I2 FROM 1 BY 1
+            UNTIL WS-I2 > WS-NEW-LEN OR WS-RC NOT = RC-OK
+       MOVE WS-OBUF-NEW(WS-I2:1) TO WB-REC
+       WRITE WB-REC
+       IF WS-FS-WRB NOT = "00"
+          MOVE "ORFANO_TEMP_SCRITTURA" TO WS-DIAG-TXT
+          MOVE WS-I2 TO WS-CUR
+          PERFORM FAIL-IO
+       END-IF
+>>IF TEST-HOOKS IS DEFINED
+       IF WS-I2 = 20
+          MOVE "O01" TO WS-HK-TAG
+          PERFORM HOOK
+       END-IF
+>>END-IF
+    END-PERFORM
+    CLOSE WRB-FILE
+    IF WS-RC = RC-OK AND WS-FS-WRB NOT = "00"
+       MOVE "ORFANO_TEMP_CHIUSURA" TO WS-DIAG-TXT
+       PERFORM FAIL-IO0
+    END-IF
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    MOVE WS-ORT-PATH TO WS-P-PATH-A
+    MOVE 0 TO WS-CUR
+    MOVE "FSYNC_ORFANO_TEMP" TO WS-DIAG-TXT
+    PERFORM DO-FSYNC-FILE
+    IF WS-RC NOT = RC-OK
+       EXIT PARAGRAPH
+    END-IF
+    MOVE 0 TO WS-CUR
+    MOVE "FSYNC_DIR_ORFANO_TEMP" TO WS-DIAG-TXT
+    PERFORM DO-FSYNC-DIR
+    .
+
+ORPHAN-VERIFY-TEMP.
+    MOVE WS-ORT-PATH TO WS-RDB-PATH
+    PERFORM READ-FILE
+    IF WS-EXISTS NOT = "S" OR WS-IO-OVF = "S"
+       MOVE "ORFANO_TEMP_LETTURA" TO WS-DIAG-TXT
+       PERFORM FAIL-IO0
+       EXIT PARAGRAPH
+    END-IF
+    IF WS-IOLEN NOT = WS-NEW-LEN
+       MOVE "ORFANO_TEMP_LUNGHEZZA" TO WS-DIAG-TXT
+       PERFORM FAIL-INT0
+       EXIT PARAGRAPH
+    END-IF
+    IF WS-IOBUF(1:WS-NEW-LEN) NOT = WS-OBUF-NEW(1:WS-NEW-LEN)
+       MOVE "ORFANO_TEMP_DIVERSO" TO WS-DIAG-TXT
+       PERFORM FAIL-INT0
+       EXIT PARAGRAPH
+    END-IF
+    MOVE WS-NEW-LEN TO WS-PBLEN
+    MOVE WS-IOBUF(1:WS-NEW-LEN) TO WS-PBUF(1:WS-NEW-LEN)
+    PERFORM PARSE-ORPHAN
+    IF WS-PARSE-KIND NOT = "V" OR WS-VALID-LEN NOT = WS-NEW-LEN
+       MOVE "ORFANO_TEMP_NON_VALIDO" TO WS-DIAG-TXT
+       PERFORM FAIL-INT0
+       EXIT PARAGRAPH
+    END-IF
+    IF WS-O-HAVE = "N" AND WS-HAVE-BLOCK NOT = "S"
+       MOVE "ORFANO_TEMP_NON_VALIDO" TO WS-DIAG-TXT
+       PERFORM FAIL-INT0
+       EXIT PARAGRAPH
+    END-IF
+>>IF TEST-HOOKS IS DEFINED
+    MOVE "O02" TO WS-HK-TAG
+    PERFORM HOOK
+>>END-IF
+    .
+
+PARSE-ORPHAN.
+    MOVE 1 TO WS-PP
+    MOVE 0 TO WS-VALID-LEN
+    MOVE "V" TO WS-PARSE-KIND
+    MOVE "N" TO WS-HAVE-BLOCK
+    PERFORM UNTIL WS-PP > WS-PBLEN OR WS-PARSE-KIND NOT = "V"
+       PERFORM PARSE-ONE-BLOCK
+    END-PERFORM
+    COMPUTE WS-REMAIN-LEN = WS-PBLEN - WS-VALID-LEN
+    .
+
+PARSE-ONE-BLOCK.
+    COMPUTE WS-AVAIL = WS-PBLEN - WS-PP + 1
+    IF WS-PBUF(WS-PP:1) NOT = "#"
+       MOVE "X" TO WS-PARSE-KIND
+       EXIT PARAGRAPH
+    END-IF
+    MOVE "B" TO WS-BTYPE
+    MOVE 57 TO WS-HDR-LEN
+    IF WS-AVAIL >= 2
+       COMPUTE WS-IDX = WS-PP + 1
+       IF WS-PBUF(WS-IDX:1) = "P"
+          MOVE "Q" TO WS-BTYPE
+          MOVE 24 TO WS-HDR-LEN
+       END-IF
+    END-IF
+    PERFORM VARYING WS-Q FROM 1 BY 1
+            UNTIL WS-Q > WS-HDR-LEN OR WS-PARSE-KIND NOT = "V"
+       COMPUTE WS-IDX = WS-PP + WS-Q - 1
+       IF WS-IDX > WS-PBLEN
+          MOVE "P" TO WS-PARSE-KIND
+       ELSE
+          MOVE WS-PBUF(WS-IDX:1) TO WS-CH
+          PERFORM HDR-CHAR-CHECK
+          IF WS-CLASS-OK = "N"
+             MOVE "X" TO WS-PARSE-KIND
+          END-IF
+       END-IF
+    END-PERFORM
+    IF WS-PARSE-KIND NOT = "V"
+       EXIT PARAGRAPH
+    END-IF
+    IF WS-BTYPE = "B"
+       COMPUTE WS-IDX = WS-PP + 53
+       MOVE WS-PBUF(WS-IDX:3) TO WS-LEN3
+       MOVE WS-LEN3 TO WS-DLEN
+       IF WS-DLEN < 1 OR WS-DLEN > 170
+          MOVE "X" TO WS-PARSE-KIND
+          EXIT PARAGRAPH
+       END-IF
+    ELSE
+       COMPUTE WS-IDX = WS-PP + 14
+       MOVE WS-PBUF(WS-IDX:9) TO WS-LEN9
+       MOVE WS-LEN9 TO WS-DLEN
+       IF WS-DLEN < 1 OR WS-DLEN > 32000
+          MOVE "X" TO WS-PARSE-KIND
+          EXIT PARAGRAPH
+       END-IF
+    END-IF
+    COMPUTE WS-DSTART = WS-PP + WS-HDR-LEN
+    IF WS-BTYPE = "B"
+       PERFORM VARYING WS-Q FROM 1 BY 1
+               UNTIL WS-Q > WS-DLEN OR WS-PARSE-KIND NOT = "V"
+          COMPUTE WS-IDX = WS-DSTART + WS-Q - 1
+          IF WS-IDX > WS-PBLEN
+             MOVE "P" TO WS-PARSE-KIND
+          ELSE
+             MOVE WS-PBUF(WS-IDX:1) TO WS-CH
+             IF WS-CH < " " OR WS-CH > "~"
+                MOVE "X" TO WS-PARSE-KIND
+             END-IF
+          END-IF
+       END-PERFORM
+    ELSE
+       COMPUTE WS-IDX = WS-DSTART + WS-DLEN - 1
+       IF WS-IDX > WS-PBLEN
+          MOVE "P" TO WS-PARSE-KIND
+       END-IF
+    END-IF
+    IF WS-PARSE-KIND NOT = "V"
+       EXIT PARAGRAPH
+    END-IF
+    COMPUTE WS-TSTART = WS-DSTART + WS-DLEN
+    PERFORM VARYING WS-Q FROM 1 BY 1
+            UNTIL WS-Q > 7 OR WS-PARSE-KIND NOT = "V"
+       COMPUTE WS-IDX = WS-TSTART + WS-Q - 1
+       IF WS-IDX > WS-PBLEN
+          MOVE "P" TO WS-PARSE-KIND
+       ELSE
+          MOVE WS-PBUF(WS-IDX:1) TO WS-CH
+          PERFORM TAIL-CHAR-CHECK
+          IF WS-CLASS-OK = "N"
+             MOVE "X" TO WS-PARSE-KIND
+          END-IF
+       END-IF
+    END-PERFORM
+    IF WS-PARSE-KIND NOT = "V"
+       EXIT PARAGRAPH
+    END-IF
+    COMPUTE WS-BEND = WS-TSTART + 6
+    *> Confronto esatto byte-per-byte dell'intero blocco serializzato
+    IF WS-BTYPE = "B"
+       COMPUTE WS-IDX = WS-BEND - WS-PP + 1
+       IF WS-IDX = WS-NB-LEN
+          IF WS-PBUF(WS-PP:WS-NB-LEN) = WS-NEWBLK(1:WS-NB-LEN)
+             MOVE "S" TO WS-HAVE-BLOCK
+          END-IF
+       END-IF
+    END-IF
+    MOVE WS-BEND TO WS-VALID-LEN
+    COMPUTE WS-PP = WS-BEND + 1
+    .
+
+HDR-CHAR-CHECK.
+    MOVE "S" TO WS-CLASS-OK
+    IF WS-BTYPE = "B"
+       EVALUATE TRUE
+          WHEN WS-Q <= 19
+             IF WS-CH NOT = LIT-HDR-A(WS-Q:1)
+                MOVE "N" TO WS-CLASS-OK
+             END-IF
+          WHEN WS-Q <= 28
+             PERFORM TEST-DIGIT
+          WHEN WS-Q <= 36
+             IF WS-CH NOT = LIT-HDR-B(WS-Q - 28:1)
+                MOVE "N" TO WS-CLASS-OK
+             END-IF
+          WHEN WS-Q <= 48
+             PERFORM TEST-DIGIT
+          WHEN WS-Q <= 53
+             IF WS-CH NOT = LIT-HDR-C(WS-Q - 48:1)
+                MOVE "N" TO WS-CLASS-OK
+             END-IF
+          WHEN WS-Q <= 56
+             PERFORM TEST-DIGIT
+          WHEN OTHER
+             IF WS-CH NOT = X"0A"
+                MOVE "N" TO WS-CLASS-OK
+             END-IF
+       END-EVALUATE
+    ELSE
+       EVALUATE TRUE
+          WHEN WS-Q <= 14
+             IF WS-CH NOT = LIT-QUA-A(WS-Q:1)
+                MOVE "N" TO WS-CLASS-OK
+             END-IF
+          WHEN WS-Q <= 23
+             PERFORM TEST-DIGIT
+          WHEN OTHER
+             IF WS-CH NOT = X"0A"
+                MOVE "N" TO WS-CLASS-OK
+             END-IF
+       END-EVALUATE
+    END-IF
+    .
+
+TAIL-CHAR-CHECK.
+    MOVE "S" TO WS-CLASS-OK
+    EVALUATE TRUE
+       WHEN WS-Q = 1
+          IF WS-CH NOT = X"0A"
+             MOVE "N" TO WS-CLASS-OK
+          END-IF
+       WHEN WS-Q <= 6
+          IF WS-CH NOT = LIT-END(WS-Q - 1:1)
+             MOVE "N" TO WS-CLASS-OK
+          END-IF
+       WHEN OTHER
+          IF WS-CH NOT = X"0A"
+             MOVE "N" TO WS-CLASS-OK
+          END-IF
+    END-EVALUATE
+    .
+
+*> ============================================================
+*> WRAPPER PRIMITIVE POSIX (src/mag_posix.c)
+*> ============================================================
+ACQUIRE-LOCK.
+    IF WS-LOCK-HELD = "S"
+       MOVE WS-LCK-PATH TO WS-P-PATH-A
+       PERFORM COMPUTE-PATH-LEN-A
+       CALL "MAG_LOCK_SAME_TARGET" USING BY REFERENCE WS-LOCK-FD
+                                         BY REFERENCE WS-P-PATH-A
+                                         BY REFERENCE WS-P-LEN-A
+                                         BY REFERENCE WS-P-SAME
+                                         BY REFERENCE WS-P-RC
+                                         BY REFERENCE WS-P-ERRNO
+       IF WS-P-RC NOT = 0
+          MOVE RC-IO-ERROR TO WS-FAIL-RC
+          MOVE "LOCK_VERIFICA" TO WS-DIAG-TXT
+          MOVE 0 TO WS-CUR
+          PERFORM FAIL-POSIX
+          EXIT PARAGRAPH
+       END-IF
+       IF WS-P-SAME = 1
+          EXIT PARAGRAPH
+       END-IF
+       MOVE RC-LOCKED TO WS-FAIL-RC
+       MOVE "LOCK_ALTRA_DIRECTORY" TO WS-DIAG-TXT
+       MOVE 0 TO WS-NUM9
+       PERFORM FAIL-WITH
+       EXIT PARAGRAPH
+    END-IF
+    MOVE WS-LCK-PATH TO WS-P-PATH-A
+    PERFORM COMPUTE-PATH-LEN-A
+    CALL "MAG_LOCK_ACQUIRE" USING BY REFERENCE WS-P-PATH-A
+                                  BY REFERENCE WS-P-LEN-A
+                                  BY REFERENCE WS-P-FD
+                                  BY REFERENCE WS-P-RC
+                                  BY REFERENCE WS-P-ERRNO
+    EVALUATE WS-P-RC
+       WHEN 0
+          MOVE "S" TO WS-LOCK-HELD
+          MOVE "S" TO WS-LOCK-LOCAL
+          MOVE WS-P-FD TO WS-LOCK-FD
+       WHEN 2
+          MOVE RC-LOCKED TO WS-FAIL-RC
+          MOVE "LOCK_OCCUPATO" TO WS-DIAG-TXT
+          MOVE 0 TO WS-NUM9
+          PERFORM FAIL-WITH
+       WHEN 4
+          MOVE RC-IO-ERROR TO WS-FAIL-RC
+          MOVE "LOCK_TABELLA_PIENA" TO WS-DIAG-TXT
+          MOVE 0 TO WS-CUR
+          PERFORM FAIL-POSIX
+       WHEN OTHER
+          MOVE RC-IO-ERROR TO WS-FAIL-RC
+          MOVE "LOCK_APERTURA" TO WS-DIAG-TXT
+          MOVE 0 TO WS-CUR
+          PERFORM FAIL-POSIX
+    END-EVALUATE
+    .
+
+RELEASE-LOCK.
+    IF WS-LOCK-HELD NOT = "S"
+       EXIT PARAGRAPH
+    END-IF
+    CALL "MAG_LOCK_RELEASE" USING BY REFERENCE WS-LOCK-FD
+                                  BY REFERENCE WS-P-RC
+                                  BY REFERENCE WS-P-ERRNO
+    MOVE "N" TO WS-LOCK-HELD
+    MOVE "N" TO WS-LOCK-LOCAL
+    MOVE -1 TO WS-LOCK-FD
+    IF WS-P-RC NOT = 0 AND WS-RC = RC-OK
+       MOVE RC-IO-ERROR TO WS-FAIL-RC
+       MOVE "LOCK_RILASCIO" TO WS-DIAG-TXT
+       MOVE 0 TO WS-CUR
+       PERFORM FAIL-POSIX
+    END-IF
+    .
+
+DO-FSYNC-FILE.
+    PERFORM COMPUTE-PATH-LEN-A
+    CALL "MAG_FSYNC_FILE" USING BY REFERENCE WS-P-PATH-A
+                                BY REFERENCE WS-P-LEN-A
+                                BY REFERENCE WS-P-RC
+                                BY REFERENCE WS-P-ERRNO
+    IF WS-P-RC NOT = 0
+       MOVE RC-IO-ERROR TO WS-FAIL-RC
+       PERFORM FAIL-POSIX
+    END-IF
+    .
+
+DO-FSYNC-DIR.
+    CALL "MAG_FSYNC_DIR" USING BY REFERENCE WS-DIR-SYNC
+                               BY REFERENCE WS-DIR-SLEN
+                               BY REFERENCE WS-P-RC
+                               BY REFERENCE WS-P-ERRNO
+    IF WS-P-RC NOT = 0
+       MOVE RC-IO-ERROR TO WS-FAIL-RC
+       PERFORM FAIL-POSIX
+    END-IF
+    .
+
+DO-RENAME-REPLACE.
+    PERFORM COMPUTE-PATH-LEN-A
+    PERFORM COMPUTE-PATH-LEN-B
+    CALL "MAG_RENAME_REPLACE" USING BY REFERENCE WS-P-PATH-A
+                                    BY REFERENCE WS-P-LEN-A
+                                    BY REFERENCE WS-P-PATH-B
+                                    BY REFERENCE WS-P-LEN-B
+                                    BY REFERENCE WS-P-RC
+                                    BY REFERENCE WS-P-ERRNO
+    IF WS-P-RC NOT = 0
+       MOVE RC-IO-ERROR TO WS-FAIL-RC
+       MOVE 0 TO WS-CUR
+       PERFORM FAIL-POSIX
+    END-IF
+    .
+
+DO-SHA256-FILE.
+    PERFORM COMPUTE-PATH-LEN-A
+    MOVE SPACES TO WS-P-HEX
+    CALL "MAG_SHA256_FILE" USING BY REFERENCE WS-P-PATH-A
+                                 BY REFERENCE WS-P-LEN-A
+                                 BY REFERENCE WS-P-EXPLEN
+                                 BY REFERENCE WS-P-HEX
+                                 BY REFERENCE WS-P-RC
+                                 BY REFERENCE WS-P-ERRNO
+    IF WS-P-RC NOT = 0
+       MOVE RC-IO-ERROR TO WS-FAIL-RC
+       MOVE 0 TO WS-CUR
+       PERFORM FAIL-POSIX
+    END-IF
+    .
+
+DO-COMPARE-FILES.
+    PERFORM COMPUTE-PATH-LEN-A
+    PERFORM COMPUTE-PATH-LEN-B
+    MOVE 0 TO WS-P-EQ
+    CALL "MAG_COMPARE_FILES" USING BY REFERENCE WS-P-PATH-A
+                                   BY REFERENCE WS-P-LEN-A
+                                   BY REFERENCE WS-P-PATH-B
+                                   BY REFERENCE WS-P-LEN-B
+                                   BY REFERENCE WS-P-EXPLEN
+                                   BY REFERENCE WS-P-EQ
+                                   BY REFERENCE WS-P-RC
+                                   BY REFERENCE WS-P-ERRNO
+    IF WS-P-RC NOT = 0
+       MOVE RC-IO-ERROR TO WS-FAIL-RC
+       MOVE 0 TO WS-CUR
+       PERFORM FAIL-POSIX
+    END-IF
+    .
+
+CHECK-EXISTS-POSIX.
+    PERFORM COMPUTE-PATH-LEN-A
+    CALL "MAG_FILE_EXISTS" USING BY REFERENCE WS-P-PATH-A
+                                 BY REFERENCE WS-P-LEN-A
+                                 BY REFERENCE WS-P-STATE
+                                 BY REFERENCE WS-P-RC
+                                 BY REFERENCE WS-P-ERRNO
+    IF WS-P-RC NOT = 0
+       MOVE "E" TO WS-EXISTS
+       EXIT PARAGRAPH
+    END-IF
+    EVALUATE WS-P-STATE
+       WHEN 0
+          MOVE "N" TO WS-EXISTS
+       WHEN 1
+          MOVE "S" TO WS-EXISTS
+       WHEN OTHER
+          MOVE "E" TO WS-EXISTS
+    END-EVALUATE
+    .
+
+READ-FILE.
+    MOVE 0 TO WS-IOLEN
+    MOVE "N" TO WS-EXISTS
+    MOVE "N" TO WS-IO-OVF
+    OPEN INPUT RDB-FILE
+    EVALUATE WS-FS-RDB
+       WHEN "00"
+          MOVE "S" TO WS-EXISTS
+       WHEN "35"
+          EXIT PARAGRAPH
+       WHEN OTHER
+          MOVE "E" TO WS-EXISTS
+          EXIT PARAGRAPH
+    END-EVALUATE
+    MOVE "N" TO WS-EOF
+    PERFORM UNTIL WS-EOF = "S" OR WS-IO-OVF = "S"
+                  OR WS-EXISTS = "E"
+       READ RDB-FILE
+          AT END
+             MOVE "S" TO WS-EOF
+          NOT AT END
+             IF WS-IOLEN >= 32768
+                MOVE "S" TO WS-IO-OVF
+             ELSE
+                ADD 1 TO WS-IOLEN
+                MOVE RB-REC TO WS-IOBUF(WS-IOLEN:1)
+             END-IF
+       END-READ
+       IF WS-EOF NOT = "S" AND WS-IO-OVF NOT = "S"
+          AND WS-FS-RDB NOT = "00"
+          MOVE "E" TO WS-EXISTS
+       END-IF
+    END-PERFORM
+    CLOSE RDB-FILE
+    IF WS-EXISTS = "S" AND WS-FS-RDB NOT = "00"
+       MOVE "E" TO WS-EXISTS
+    END-IF
+    .
+
+CHECK-TRACES.
+    MOVE "N" TO WS-TRACES
+    MOVE WS-ORF-PATH TO WS-P-PATH-A
+    PERFORM TRACE-ONE
+    MOVE WS-ORT-PATH TO WS-P-PATH-A
+    PERFORM TRACE-ONE
+    MOVE WS-NEW-PATH TO WS-P-PATH-A
+    PERFORM TRACE-ONE
+    MOVE WS-BAK-PATH TO WS-P-PATH-A
+    PERFORM TRACE-ONE
+    MOVE WS-RBK-PATH TO WS-P-PATH-A
+    PERFORM TRACE-ONE
+    IF WS-TRACES = "S"
+       EXIT PARAGRAPH
+    END-IF
+    COMPUTE WS-PLEN2 =
+        FUNCTION LENGTH(FUNCTION TRIM(WS-BAK-PATH TRAILING))
+    PERFORM VARYING WS-ARC-I FROM 1 BY 1
+            UNTIL WS-ARC-I > 999 OR WS-TRACES = "S"
+       MOVE WS-ARC-I TO WS-NUM3
+       MOVE SPACES TO WS-P-PATH-A
+       STRING WS-BAK-PATH(1:WS-PLEN2) DELIMITED BY SIZE
+              "." DELIMITED BY SIZE
+              WS-NUM3 DELIMITED BY SIZE
+              INTO WS-P-PATH-A
+       END-STRING
+       PERFORM TRACE-ONE
+    END-PERFORM
+    .
+
+TRACE-ONE.
+    IF WS-TRACES = "S"
+       EXIT PARAGRAPH
+    END-IF
+    PERFORM CHECK-EXISTS-POSIX
+    IF WS-EXISTS NOT = "N"
+       MOVE "S" TO WS-TRACES
+    END-IF
+    .
+
+>>IF TEST-HOOKS IS DEFINED
+HOOK.
+    IF WS-HK-ENV NOT = SPACES
+       AND FUNCTION TRIM(WS-HK-ENV) = FUNCTION TRIM(WS-HK-TAG)
+       MOVE RC-IO-ERROR TO WS-FAIL-RC
+       MOVE "INTERRUZIONE_SIMULATA" TO WS-DIAG-TXT
+       MOVE 0 TO WS-NUM9
+       PERFORM FAIL-WITH
+    END-IF
+    .
+>>END-IF
+
+*> ============================================================
+*> UTILITA'
+*> ============================================================
+BUILD-PATHS.
+    MOVE 0 TO WS-PLEN
+    MOVE SPACES TO WS-DIR-BUF
+    MOVE SPACES TO WS-DIR-SYNC
+    MOVE 0 TO WS-DIR-SLEN
+    *> Rifiuta byte NUL (0x00) in JRQ-DIR (protezione JNI/C)
+    PERFORM VARYING WS-P FROM 1 BY 1 UNTIL WS-P > 200
+       IF JRQ-DIR(WS-P:1) = X"00"
+          MOVE RC-USAGE TO WS-FAIL-RC
+          MOVE "DIR_NON_VALIDA" TO WS-DIAG-TXT
+          MOVE WS-P TO WS-NUM9
+          PERFORM FAIL-WITH
+          EXIT PARAGRAPH
+       END-IF
+    END-PERFORM
+    IF JRQ-DIR NOT = SPACES
+       MOVE FUNCTION LENGTH(FUNCTION TRIM(JRQ-DIR TRAILING))
+            TO WS-PLEN
+       MOVE JRQ-DIR TO WS-DIR-BUF
+       MOVE JRQ-DIR(1:WS-PLEN) TO WS-DIR-SYNC
+       MOVE WS-PLEN TO WS-DIR-SLEN
+       IF WS-DIR-BUF(WS-PLEN:1) NOT = "/"
+          ADD 1 TO WS-PLEN
+          MOVE "/" TO WS-DIR-BUF(WS-PLEN:1)
+       END-IF
+    END-IF
+    MOVE "movimenti.dat" TO WS-NAME-IN
+    PERFORM MAKE-PATH
+    MOVE WS-PATH-OUT TO WS-JRN-PATH
+    MOVE "soglie.dat" TO WS-NAME-IN
+    PERFORM MAKE-PATH
+    MOVE WS-PATH-OUT TO WS-THR-PATH
+    MOVE "magazzino.lock" TO WS-NAME-IN
+    PERFORM MAKE-PATH
+    MOVE WS-PATH-OUT TO WS-LCK-PATH
+    MOVE "movimenti.dat.orfano" TO WS-NAME-IN
+    PERFORM MAKE-PATH
+    MOVE WS-PATH-OUT TO WS-ORF-PATH
+    MOVE "movimenti.dat.orfano.nuovo" TO WS-NAME-IN
+    PERFORM MAKE-PATH
+    MOVE WS-PATH-OUT TO WS-ORT-PATH
+    MOVE "movimenti.dat.nuovo" TO WS-NAME-IN
+    PERFORM MAKE-PATH
+    MOVE WS-PATH-OUT TO WS-NEW-PATH
+    MOVE "movimenti.dat.prerecupero" TO WS-NAME-IN
+    PERFORM MAKE-PATH
+    MOVE WS-PATH-OUT TO WS-BAK-PATH
+    MOVE "movimenti.dat.rollback.tmp" TO WS-NAME-IN
+    PERFORM MAKE-PATH
+    MOVE WS-PATH-OUT TO WS-RBK-PATH
+    MOVE "movimenti.dat.rec.tx" TO WS-NAME-IN
+    PERFORM MAKE-PATH
+    MOVE WS-PATH-OUT TO WS-TX-PATH
+    MOVE "movimenti.dat.rec.tx.tmp" TO WS-NAME-IN
+    PERFORM MAKE-PATH
+    MOVE WS-PATH-OUT TO WS-TXT-PATH
+    MOVE WS-JRN-PATH TO WS-APP-PATH
+    .
+
+MAKE-PATH.
+    MOVE SPACES TO WS-PATH-OUT
+    IF WS-PLEN = 0
+       MOVE WS-NAME-IN TO WS-PATH-OUT
+    ELSE
+       STRING WS-DIR-BUF(1:WS-PLEN) DELIMITED BY SIZE
+              WS-NAME-IN DELIMITED BY SPACE
+              INTO WS-PATH-OUT
+       END-STRING
+    END-IF
+    .
+
+COMPUTE-PATH-LEN-A.
+    IF WS-P-PATH-A = SPACES
+       MOVE 0 TO WS-P-LEN-A
+    ELSE
+       MOVE FUNCTION LENGTH(FUNCTION TRIM(WS-P-PATH-A TRAILING))
+            TO WS-P-LEN-A
+    END-IF
+    .
+
+COMPUTE-PATH-LEN-B.
+    IF WS-P-PATH-B = SPACES
+       MOVE 0 TO WS-P-LEN-B
+    ELSE
+       MOVE FUNCTION LENGTH(FUNCTION TRIM(WS-P-PATH-B TRAILING))
+            TO WS-P-LEN-B
+    END-IF
+    .
+
+RESET-STOCK.
+    PERFORM VARYING WS-K FROM 1 BY 1 UNTIL WS-K > MAT-COUNT
+       MOVE 0 TO STK-ON-HAND(WS-K)
+       MOVE "N" TO STK-HAS-INIT(WS-K)
+    END-PERFORM
+    .
+
+FILL-STATE.
+    MOVE WS-NREC TO JRS-COUNT
+    MOVE WS-NREC TO JRS-SEQ
+    MOVE WS-LAST-CHK TO JRS-LAST-CHK
+    MOVE WS-LAST-TS TO JRS-LAST-TS
+    MOVE WS-TAIL-LEN TO JRS-TAIL-LEN
+    PERFORM VARYING WS-K FROM 1 BY 1 UNTIL WS-K > MAT-COUNT
+       MOVE STK-ON-HAND(WS-K) TO JRS-STOCK(WS-K)
+       MOVE STK-HAS-INIT(WS-K) TO JRS-INIT(WS-K)
+    END-PERFORM
+    .
+
+FIND-MATERIAL.
+    MOVE 0 TO WS-MIDX
+    PERFORM VARYING WS-K FROM 1 BY 1
+            UNTIL WS-K > MAT-COUNT OR WS-MIDX > 0
+       IF MAT-CODE(WS-K) = WS-SEARCH-MAT
+          MOVE WS-K TO WS-MIDX
+       END-IF
+    END-PERFORM
+    .
+
+FIND-OPID.
+    MOVE 0 TO WS-FOUND-IDX
+    PERFORM VARYING WS-J FROM 1 BY 1
+            UNTIL WS-J > WS-NOPID OR WS-FOUND-IDX > 0
+       IF OT-OPID(WS-J) = WS-SEARCH-OPID
+          MOVE WS-J TO WS-FOUND-IDX
+       END-IF
+    END-PERFORM
+    .
+
+FAIL-WITH.
+    MOVE WS-FAIL-RC TO WS-RC
+    MOVE SPACES TO WS-DIAG
+    STRING WS-DIAG-TXT DELIMITED BY "  "
+           " N=" DELIMITED BY SIZE
+           WS-NUM9 DELIMITED BY SIZE
+           INTO WS-DIAG
+    END-STRING
+    .
+
+FAIL-POSIX.
+    MOVE WS-FAIL-RC TO WS-RC
+    MOVE WS-CUR TO WS-NUM9
+    MOVE WS-P-ERRNO TO WS-ERR-DISP
+    MOVE SPACES TO WS-DIAG
+    STRING WS-DIAG-TXT DELIMITED BY "  "
+           " N=" DELIMITED BY SIZE
+           WS-NUM9 DELIMITED BY SIZE
+           " ERR=" DELIMITED BY SIZE
+           FUNCTION TRIM(WS-ERR-DISP) DELIMITED BY SIZE
+           INTO WS-DIAG
+    END-STRING
+    .
+
+FAIL-INT.
+    MOVE RC-INTEGRITY TO WS-FAIL-RC
+    MOVE WS-CUR TO WS-NUM9
+    PERFORM FAIL-WITH
+    .
+
+FAIL-INT0.
+    MOVE 0 TO WS-CUR
+    PERFORM FAIL-INT
+    .
+
+FAIL-IO.
+    MOVE RC-IO-ERROR TO WS-FAIL-RC
+    MOVE WS-CUR TO WS-NUM9
+    PERFORM FAIL-WITH
+    .
+
+FAIL-IO0.
+    MOVE 0 TO WS-CUR
+    PERFORM FAIL-IO
+    .
+
+FAIL-CLASS.
+    MOVE RC-INTEGRITY TO WS-RC
+    MOVE WS-CUR TO WS-NUM9
+    MOVE WS-BAD-POS TO WS-NUM3
+    MOVE SPACES TO WS-DIAG
+    STRING WS-DIAG-TXT DELIMITED BY "  "
+           " N=" DELIMITED BY SIZE
+           WS-NUM9 DELIMITED BY SIZE
+           " BYTE=" DELIMITED BY SIZE
+           WS-NUM3 DELIMITED BY SIZE
+           INTO WS-DIAG
+    END-STRING
+    .
+
+END PROGRAM MAGJRN.
