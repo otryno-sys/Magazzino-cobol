@@ -100,6 +100,38 @@ static void *t2_reacquire(void *arg) {
     return NULL;
 }
 
+typedef struct {
+    char path[256];
+    volatile int stop;
+} mut_arg_t;
+
+static void *mut_fn(void *arg) {
+    mut_arg_t *ma = (mut_arg_t *)arg;
+    char tmp_p[280];
+    snprintf(tmp_p, sizeof(tmp_p), "%s.swap", ma->path);
+    char chunk[4096];
+    memset(chunk, 'B', sizeof(chunk));
+    while (!ma->stop) {
+        int mfd = open(tmp_p, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+        if (mfd >= 0) {
+            for (int k = 0; k < 64; k++) {
+                (void)write(mfd, chunk, sizeof(chunk));
+            }
+            close(mfd);
+            (void)rename(tmp_p, ma->path);
+        }
+        mfd = open(ma->path, O_WRONLY | O_TRUNC);
+        if (mfd >= 0) {
+            memset(chunk, (chunk[0] == 'B') ? 'C' : 'B', sizeof(chunk));
+            for (int k = 0; k < 32; k++) {
+                (void)write(mfd, chunk, sizeof(chunk));
+            }
+            close(mfd);
+        }
+    }
+    return NULL;
+}
+
 int main(int argc, char **argv) {
     const char *base = (argc > 1) ? argv[1] : "/tmp/magjrn_posix_test";
     char cmd[512];
@@ -372,6 +404,90 @@ int main(int argc, char **argv) {
     l2 = (int32_t)strlen(p3);
     MAG_FILE_EXISTS(p3, &l2, &state, &rc, &err);
     CHECK(rc == POSIX_RC_OK && state == 0, "FILE_EXISTS absent -> 0");
+
+    /* === ADV-01: self-rename & alias MUST NOT unlink the file === */
+    {
+        struct stat st_chk;
+        char p_other[256];
+        snprintf(p1, sizeof(p1), "%s/adv01_self", base);
+        write_file(p1, "KEEP_SELF", 9);
+        l1 = (int32_t)strlen(p1);
+        MAG_RENAME_NOREPLACE(p1, &l1, p1, &l1, &rc, &err);
+        CHECK(rc == POSIX_RC_INVAL && err == EINVAL && lstat(p1, &st_chk) == 0,
+              "ADV-01a self-rename (p,p) -> INVAL, file preserved");
+
+        snprintf(p1, sizeof(p1), "%s/adv01_alias", base);
+        snprintf(p2, sizeof(p2), "%s/./adv01_alias", base);
+        write_file(p1, "KEEP_ALIAS", 10);
+        l1 = (int32_t)strlen(p1); l2 = (int32_t)strlen(p2);
+        MAG_RENAME_NOREPLACE(p1, &l1, p2, &l2, &rc, &err);
+        CHECK(rc == POSIX_RC_INVAL && err == EINVAL && lstat(p1, &st_chk) == 0,
+              "ADV-01b alias (/dir/foo -> /dir/./foo) -> INVAL, file preserved");
+
+        /* Even with an unrelated hardlink (st_nlink == 2), alias MUST fail */
+        snprintf(p_other, sizeof(p_other), "%s/adv01_other_hl", base);
+        assert(link(p1, p_other) == 0);
+        MAG_RENAME_NOREPLACE(p1, &l1, p2, &l2, &rc, &err);
+        CHECK(rc == POSIX_RC_INVAL && err == EINVAL && lstat(p1, &st_chk) == 0 && st_chk.st_nlink == 2,
+              "ADV-01c alias with st_nlink==2 -> INVAL, both links preserved");
+
+        /* Trailing slash failsafe */
+        snprintf(p2, sizeof(p2), "%s/adv01_alias/", base);
+        l2 = (int32_t)strlen(p2);
+        MAG_RENAME_NOREPLACE(p1, &l1, p2, &l2, &rc, &err);
+        CHECK(rc == POSIX_RC_INVAL && err == EINVAL && lstat(p1, &st_chk) == 0,
+              "ADV-01d trailing slash -> INVAL, file preserved");
+    }
+
+    /* === ADV-04: symlink as source MUST be rejected with ELOOP === */
+    {
+        struct stat st_chk;
+        snprintf(p1, sizeof(p1), "%s/adv04_tgt", base);
+        snprintf(p2, sizeof(p2), "%s/adv04_sym", base);
+        snprintf(p3, sizeof(p3), "%s/adv04_dst", base);
+        write_file(p1, "TGT", 3);
+        assert(symlink(p1, p2) == 0);
+        l1 = (int32_t)strlen(p2); l2 = (int32_t)strlen(p3);
+        MAG_RENAME_NOREPLACE(p2, &l1, p3, &l2, &rc, &err);
+        CHECK(rc == POSIX_RC_IOERR && err == ELOOP && lstat(p2, &st_chk) == 0 && lstat(p3, &st_chk) != 0,
+              "ADV-04 symlink source -> ELOOP, symlink untouched, dst absent");
+    }
+
+    /* === ADV-03: real concurrent mutation test (NO test hooks) === */
+    {
+        mut_arg_t ma;
+        snprintf(ma.path, sizeof(ma.path), "%s/adv03_race.dat", base);
+        ma.stop = 0;
+        char init_buf[4096];
+        memset(init_buf, 'A', sizeof(init_buf));
+        write_file(ma.path, init_buf, sizeof(init_buf));
+
+        /* Reference stable copy of size 262144 for MAG_COMPARE_FILES */
+        char ref_p[256];
+        snprintf(ref_p, sizeof(ref_p), "%s/adv03_ref.dat", base);
+        write_file(ref_p, init_buf, sizeof(init_buf));
+
+        pthread_t mth;
+        pthread_create(&mth, NULL, mut_fn, &ma);
+        int estale_seen = 0;
+        int other_err = 0;
+        l1 = (int32_t)strlen(ma.path);
+        l2 = (int32_t)strlen(ref_p);
+        elen = -1;
+        for (int it = 0; it < 200; it++) {
+            MAG_SHA256_FILE(ma.path, &l1, &elen, hex, &rc, &err);
+            if (rc == POSIX_RC_IOERR && err == ESTALE) estale_seen++;
+            else if (rc != POSIX_RC_OK && err != ENOENT) other_err++;
+            MAG_COMPARE_FILES(ma.path, &l1, ref_p, &l2, &elen, &eq, &rc, &err);
+            if (rc == POSIX_RC_IOERR && err == ESTALE) estale_seen++;
+            else if (rc != POSIX_RC_OK && err != ENOENT) other_err++;
+        }
+        ma.stop = 1;
+        pthread_join(mth, NULL);
+        CHECK(estale_seen > 0 && other_err == 0, "ADV-03 real concurrent mutation detected with ESTALE (no hooks)");
+        printf("INFO: ADV-03 concurrent race detected ESTALE %d times across 400 calls (other_err=%d)\n",
+               estale_seen, other_err);
+    }
 
     if (g_fail == 0) {
         printf("\033[32mPASS\033[0m C_POSIX_SUITE: PASS=%d FAIL=%d\n", g_pass, g_fail);

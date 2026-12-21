@@ -128,7 +128,7 @@ echo "[4/6] Collegamento eseguibili COBOL di test"
         -lpthread -o "$BUILD/test_reg04"
 )
 
-echo "[5/6] Compilazione driver di compatibilita' contratti (test_contract_compat)"
+echo "[5/6] Compilazione driver contratti, ABI layout e harness differenziali"
 if [[ "$RESOLVED" == "contract" || "$RESOLVED" == "prod" ]]; then
     (
         cd "$BUILD"
@@ -136,9 +136,45 @@ if [[ "$RESOLVED" == "contract" || "$RESOLVED" == "prod" ]]; then
             "$ROOT/tests/test_contract_compat.cob" \
             "$BUILD/MAGTIME.o" "$BUILD/MAGCHK.o" \
             -o "$BUILD/test_contract_compat"
+
+        # Harness differenziali (-fec=data) per MAGCHK e MAGTIME
+        cobc -x -free -I "$COPY_DIR" -Wall -g -fec=data \
+            "$ROOT/tests/harness_magchk.cob" "$BUILD/MAGCHK.o" \
+            -o "$BUILD/harness_magchk"
+        cobc -x -free -I "$COPY_DIR" -Wall -g -fec=data \
+            "$ROOT/tests/harness_magtime.cob" "$BUILD/MAGTIME.o" \
+            -o "$BUILD/harness_magtime"
+
+        # ABI layout verifier: ASCII (3584B), EBCDIC (3584B), SLS (3587B)
+        cobc -c -free -I "$COPY_DIR" -Wall -O2 -fsign=ascii \
+            "$ROOT/tests/test_abi_cobol.cob" -o "$BUILD/test_abi_cobol_ascii.o"
+        cobc -c -free -I "$COPY_DIR" -Wall -O2 -fsign=ebcdic \
+            "$ROOT/tests/test_abi_cobol.cob" -o "$BUILD/test_abi_cobol_ebcdic.o"
+
+        mkdir -p "$BUILD/alt_sls_copy"
+        cp "$COPY_DIR/MAGDEF.cpy" "$BUILD/alt_sls_copy/MAGDEF.cpy"
+        sed 's/JRS-STOCK           PIC S9(9) OCCURS 3 TIMES\./JRS-STOCK           PIC S9(9) SIGN LEADING SEPARATE OCCURS 3 TIMES./' \
+            "$COPY_DIR/MAGJRNIF.cpy" > "$BUILD/alt_sls_copy/MAGJRNIF.cpy"
+        cobc -c -free -I "$BUILD/alt_sls_copy" -Wall -O2 -fsign=ascii \
+            "$ROOT/tests/test_abi_cobol.cob" -o "$BUILD/test_abi_cobol_sls.o"
+        cobc -c -free -I "$BUILD/alt_sls_copy" -Wall -O2 -fsign=ascii \
+            "$ROOT/src/MAGJRN.cob" -o "$BUILD/MAGJRN_sls.o"
+        cobc -x -free -I "$BUILD/alt_sls_copy" -Wall -O2 -fsign=ascii \
+            "$ROOT/tests/TESTJRN.cob" \
+            "$BUILD/MAGJRN_sls.o" "$BUILD/MAGTIME.o" "$BUILD/MAGCHK.o" "$BUILD/mag_posix.o" \
+            -lpthread -o "$BUILD/testjrn_sls"
     )
+    gcc -std=c11 -O2 -Wall -Wextra -Werror \
+        "$ROOT/tests/test_abi_layout.c" "$BUILD/test_abi_cobol_ascii.o" \
+        -lcob -o "$BUILD/test_abi_layout_ascii"
+    gcc -std=c11 -O2 -Wall -Wextra -Werror \
+        "$ROOT/tests/test_abi_layout.c" "$BUILD/test_abi_cobol_ebcdic.o" \
+        -lcob -o "$BUILD/test_abi_layout_ebcdic"
+    gcc -std=c11 -O2 -Wall -Wextra -Werror \
+        "$ROOT/tests/test_abi_layout.c" "$BUILD/test_abi_cobol_sls.o" \
+        -lcob -o "$BUILD/test_abi_layout_sls"
 else
-    echo "[SKIP] test_contract_compat saltato in modalita' --stubs (MAGTIME stub non implementa timezone/rollover)"
+    echo "[SKIP] test_contract_compat / ABI / harness saltati in modalita' --stubs"
 fi
 
 echo "[6/6] Compilazione suite C/POSIX e helper SHA-256"

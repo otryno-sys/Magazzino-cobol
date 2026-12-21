@@ -510,6 +510,168 @@ def main():
         conc_ok = all(r == (25, "OK") for r in wres) and outv[0]["rc"] == 0 and outv[0]["count"] == 151 and outv[0]["stocks"].startswith("+000000160")
         record("STRESS (6 procs x 25 appends = 151 records + V)", conc_ok, f"workers={wres} V={outv[0]['rc']} cnt={outv[0]['count']} stk={outv[0]['stocks']}")
 
+        # --- 17. Independent Python byte-by-byte validator on the 151-record stress journal ---
+        def py_chk(pchk_bytes, rec170):
+            acc = 5381
+            for b in pchk_bytes:
+                acc = (acc * 257 + b) % 4294967291
+            for b in rec170[:159]:
+                acc = (acc * 257 + b) % 4294967291
+            return f"{acc:010d}".encode("ascii")
+
+        jraw = open(os.path.join(d, "movimenti.dat"), "rb").read()
+        ind_ok = (len(jraw) == 151 * 171)
+        prev_chk = b"0000000000"
+        seen_opids = set()
+        for idx in range(151):
+            unit = jraw[idx * 171:(idx + 1) * 171]
+            if len(unit) != 171 or unit[170:171] != b"\n" or unit[169:170] != b"#":
+                ind_ok = False; break
+            seq_b = unit[0:9]
+            opid_b = unit[9:45]
+            chk_b = unit[159:169]
+            if seq_b != f"{idx + 1:09d}".encode("ascii"):
+                ind_ok = False; break
+            if opid_b != opid_b.lower() or opid_b in seen_opids:
+                ind_ok = False; break
+            seen_opids.add(opid_b)
+            if chk_b != py_chk(prev_chk, unit[:170]):
+                ind_ok = False; break
+            prev_chk = chk_b
+        record("INDEP_VALIDATOR (151 x 171B records checked byte-by-byte in Python)", ind_ok, f"bytes={len(jraw)} unique_opids={len(seen_opids)}")
+
+        # --- 18. ADV-02 regression: symlink at movimenti.dat.orfano rejected cleanly ---
+        d = os.path.join(base_tmp, "adv02_orf_sym"); os.makedirs(d)
+        ext = os.path.join(base_tmp, "adv02_external.txt")
+        open(ext, "wb").write(b"#PARZIALE LEN=000000005\n12345\n#FINE\n")
+        make_partial_tail(d)
+        os.symlink(ext, os.path.join(d, "movimenti.dat.orfano"))
+        _, out, _ = run_jrn([cmd("R", d)], PROD_BIN)
+        record("ADV-02 (symlink movimenti.dat.orfano -> RC 12 ORFANO_LETTURA)",
+               out[0]["rc"] == 12 and "ORFANO_LETTURA" in out[0]["diag"]
+               and open(ext, "rb").read() == b"#PARZIALE LEN=000000005\n12345\n#FINE\n",
+               out[0]["diag"])
+
+        # --- 19. T-ERR-01..05: POSIX failure injection through MAGJRN.cob ---
+        # FSYNC_FILE on A -> RC 12, retry same OPID -> RC 0 DUPLICATO_IDENTICO
+        d = os.path.join(base_tmp, "terr_fsync_file"); os.makedirs(d)
+        _, o1, _ = run_jrn([cmd("A", d, "00000000-0000-4000-8000-0000000000e1", "2026-12-20T08:00:00+00:00", "I", "NITRO", "+0000010", "000000000", "FS")],
+                           FI_BIN, {"MAG_POSIX_FAIL_OP": "FSYNC_FILE"})
+        _, o2, _ = run_jrn([cmd("A", d, "00000000-0000-4000-8000-0000000000e1", "2026-12-20T08:00:00+00:00", "I", "NITRO", "+0000010", "000000000", "FS")],
+                           FI_BIN)
+        record("T-ERR-01 (FSYNC_FILE on A -> RC 12 ERR=000000005, idempotent retry)",
+               o1[0]["rc"] == 12 and "ERR=000000005" in o1[0]["diag"] and o2[0]["rc"] == 0 and o2[0]["result"] == "DUPLICATO_IDENTICO",
+               f"o1={o1[0]['diag']} o2={o2[0]['rc']}/{o2[0]['result']}")
+
+        # FSYNC_DIR on A (new file) -> RC 12, retry -> RC 0 DUPLICATO_IDENTICO
+        d = os.path.join(base_tmp, "terr_fsync_dir"); os.makedirs(d)
+        _, o1, _ = run_jrn([cmd("A", d, "00000000-0000-4000-8000-0000000000e2", "2026-12-20T08:00:00+00:00", "I", "NITRO", "+0000010", "000000000", "FD")],
+                           FI_BIN, {"MAG_POSIX_FAIL_OP": "FSYNC_DIR"})
+        _, o2, _ = run_jrn([cmd("A", d, "00000000-0000-4000-8000-0000000000e2", "2026-12-20T08:00:00+00:00", "I", "NITRO", "+0000010", "000000000", "FD")],
+                           FI_BIN)
+        record("T-ERR-02 (FSYNC_DIR on new A -> RC 12 ERR=000000005, retry OK)",
+               o1[0]["rc"] == 12 and "ERR=000000005" in o1[0]["diag"] and o2[0]["rc"] == 0,
+               f"o1={o1[0]['diag']} o2={o2[0]['rc']}/{o2[0]['result']}")
+
+        # CLOSE failure on lock release (using read-only V so MAG_FSYNC_FILE is not called first) -> RC 12, slot freed
+        d = os.path.join(base_tmp, "terr_close"); os.makedirs(d)
+        make_base_journal(d)
+        _, o1, _ = run_jrn([cmd("V", d)], FI_BIN, {"MAG_POSIX_FAIL_OP": "CLOSE"})
+        _, o2, _ = run_jrn([cmd("V", d)], FI_BIN)
+        record("T-ERR-03 (CLOSE on release -> RC 12 LOCK_RILASCIO ERR=000000005, no zombie slot)",
+               o1[0]["rc"] == 12 and "LOCK_RILASCIO" in o1[0]["diag"] and "ERR=000000005" in o1[0]["diag"] and o2[0]["rc"] == 0,
+               f"o1={o1[0]['diag']} o2={o2[0]['rc']}")
+
+        # RENAME_REPLACE failure on R -> RC 12, retry completes cleanly
+        d = os.path.join(base_tmp, "terr_ren"); os.makedirs(d)
+        valid_part, partial = make_partial_tail(d)
+        _, o1, _ = run_jrn([cmd("R", d)], FI_BIN, {"MAG_POSIX_FAIL_OP": "RENAME_REPLACE"})
+        _, o2, _ = run_jrn([cmd("R", d)], FI_BIN)
+        record("T-ERR-04 (RENAME_REPLACE on R -> RC 12 ERR=000000005, retry OK)",
+               o1[0]["rc"] == 12 and "ERR=000000005" in o1[0]["diag"] and o2[0]["rc"] == 0
+               and open(os.path.join(d, "movimenti.dat"), "rb").read() == valid_part,
+               f"o1={o1[0]['diag']} o2={o2[0]['rc']}")
+
+        # UNLINK failure in RECOVER-COMMITTED -> RC 12, .rec.tx preserved, retry OK
+        d = os.path.join(base_tmp, "terr_unlink"); os.makedirs(d)
+        valid_part, _ = make_partial_tail(d)
+        run_jrn([cmd("R", d)], FI_BIN, {"MAGJRN_ABORT_AT": "C04"})
+        _, o1, _ = run_jrn([cmd("R", d)], FI_BIN, {"MAG_POSIX_FAIL_OP": "UNLINK"})
+        tx_kept = os.path.exists(os.path.join(d, "movimenti.dat.rec.tx"))
+        _, o2, _ = run_jrn([cmd("R", d)], FI_BIN)
+        record("T-ERR-05 (UNLINK on COMMITTED -> RC 12 ERR=000000005, .rec.tx kept, retry OK)",
+               o1[0]["rc"] == 12 and "ERR=000000005" in o1[0]["diag"] and tx_kept and o2[0]["rc"] == 0
+               and not os.path.exists(os.path.join(d, "movimenti.dat.rec.tx")),
+               f"o1={o1[0]['diag']} tx_kept={tx_kept} o2={o2[0]['rc']}")
+
+        # --- 20. T-FI-B02 (pre-existing different .prerecupero + crash at B02) ---
+        d = os.path.join(base_tmp, "fi_b02"); os.makedirs(d)
+        valid_part, partial = make_partial_tail(d)
+        open(os.path.join(d, "movimenti.dat.prerecupero"), "wb").write(b"OLD_BACKUP_CONTENT")
+        _, o1, _ = run_jrn([cmd("R", d)], FI_BIN, {"MAGJRN_ABORT_AT": "B02"})
+        _, o2, _ = run_jrn([cmd("R", d)], FI_BIN)
+        b1 = open(os.path.join(d, "movimenti.dat.prerecupero.001"), "rb").read()
+        b2 = open(os.path.join(d, "movimenti.dat.prerecupero.002"), "rb").read()
+        record("T-FI-B02 (old diff backup archived as .001, new as .002)",
+               o1[0]["rc"] == 12 and o2[0]["rc"] == 0 and b1 == b"OLD_BACKUP_CONTENT" and b2 == partial,
+               f"r1={o1[0]['rc']} r2={o2[0]['rc']} b1={len(b1)}B b2={len(b2)}B")
+
+        # --- 21. Missing dir, read-only dir, read-only journal ---
+        missing_dir = os.path.join(base_tmp, "does_not_exist")
+        _, o_miss, _ = run_jrn([cmd("V", missing_dir)], PROD_BIN)
+        record("ADV-ENV (missing dir -> RC 12 ERR=000000002)", o_miss[0]["rc"] == 12 and "ERR=000000002" in o_miss[0]["diag"], o_miss[0]["diag"])
+
+        ro_dir = os.path.join(base_tmp, "ro_dir"); os.makedirs(ro_dir)
+        os.chmod(ro_dir, 0o555)
+        _, o_ro_dir, _ = run_jrn([cmd("V", ro_dir)], PROD_BIN)
+        os.chmod(ro_dir, 0o700)
+        record("ADV-ENV (read-only dir -> RC 12 ERR=000000013)", o_ro_dir[0]["rc"] == 12 and "ERR=000000013" in o_ro_dir[0]["diag"], o_ro_dir[0]["diag"])
+
+        d = os.path.join(base_tmp, "ro_jrn"); os.makedirs(d)
+        make_base_journal(d)
+        os.chmod(os.path.join(d, "movimenti.dat"), 0o444)
+        _, o_ro_va, _ = run_jrn([
+            cmd("V", d),
+            cmd("A", d, "00000000-0000-4000-8000-0000000000f1", "2026-12-20T12:00:00+00:00", "C", "NITRO", "+0000001", "000000000", "RO"),
+        ], PROD_BIN)
+        os.chmod(os.path.join(d, "movimenti.dat"), 0o600)
+        record("ADV-ENV (read-only movimenti.dat: V=0, A=12)", [x["rc"] for x in o_ro_va] == [0, 12], str([x["diag"] for x in o_ro_va]))
+
+        # --- 22. COMMITTING with missing movimenti.dat -> POST_COMMIT_ASSENTE rollback ---
+        d = os.path.join(base_tmp, "post_commit_absent"); os.makedirs(d)
+        valid_part, partial = make_partial_tail(d)
+        run_jrn([cmd("R", d)], FI_BIN, {"MAGJRN_ABORT_AT": "C02"})
+        os.unlink(os.path.join(d, "movimenti.dat"))
+        _, o_rb, _ = run_jrn([cmd("R", d)], FI_BIN)
+        restored = open(os.path.join(d, "movimenti.dat"), "rb").read()
+        record("ADV-TX (COMMITTING missing movimenti.dat -> rollback restores original)",
+               o_rb[0]["rc"] == 12 and "ROLLBACK_OK:POST_COMMIT_ASSENTE" in o_rb[0]["diag"] and restored == partial,
+               o_rb[0]["diag"])
+
+        # --- 23. Repeated R idempotency (5 consecutive calls) ---
+        d = os.path.join(base_tmp, "repeat_r"); os.makedirs(d)
+        make_partial_tail(d)
+        _, o_rep, _ = run_jrn([cmd("R", d)] * 5, PROD_BIN)
+        b1_only = os.path.exists(os.path.join(d, "movimenti.dat.prerecupero.001")) and not os.path.exists(os.path.join(d, "movimenti.dat.prerecupero.002"))
+        record("ADV-IDEMP (5x consecutive R: 1 RECUPERATO + 4 NESSUN_RECUPERO)",
+               [x["rc"] for x in o_rep] == [0, 0, 0, 0, 0]
+               and [x["result"] for x in o_rep] == ["RECUPERATO"] + ["NESSUN_RECUPERO"] * 4
+               and b1_only,
+               str([x["result"] for x in o_rep]))
+
+        # --- 24. TEST-PRINT non-ASCII rejection in JRQ-REASON (0x7F, 0x80, 0xFF) ---
+        d = os.path.join(base_tmp, "non_ascii"); os.makedirs(d)
+        make_base_journal(d)
+        bad_rcs = []
+        for idx, bval in enumerate([0x7F, 0x80, 0xFF], 1):
+            raw_line = (f"A|{d}|00000000-0000-4000-8000-0000000000d{idx}|2026-12-20T12:00:00+00:00|C|NITRO|+0000001|000000000|BAD".encode("ascii")
+                        + bytes([bval]) + b"END|||\n")
+            p = subprocess.run([PROD_BIN], input=raw_line, capture_output=True, timeout=15)
+            out_s = p.stdout.decode("latin1").strip()
+            bad_rcs.append(int(out_s.split("|")[0]) if out_s else -1)
+        record("ADV-ASCII (JRQ-REASON rejects 0x7F, 0x80, 0xFF with RC 1)",
+               bad_rcs == [1, 1, 1], str(bad_rcs))
+
         passed = sum(1 for _, ok, _ in results if ok)
         failed = sum(1 for _, ok, _ in results if not ok)
         color = GREEN if failed == 0 else RED
