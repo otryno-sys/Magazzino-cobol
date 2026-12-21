@@ -7,29 +7,87 @@ mkdir -p "$BUILD"
 
 GREEN='\033[32m'
 RED='\033[31m'
+YELLOW='\033[33m'
 RESET='\033[0m'
 
-# Seleziona copybook e moduli approvati se presenti; altrimenti stub sintetici separati
-if [[ -f "$ROOT/copy/MAGDEF.cpy" && -f "$ROOT/copy/MAGJRNIF.cpy" && -f "$ROOT/src/MAGTIME.cob" && -f "$ROOT/src/MAGCHK.cob" ]]; then
-    COPY_DIR="$ROOT/copy"
-    MAGTIME_SRC="$ROOT/src/MAGTIME.cob"
-    MAGCHK_SRC="$ROOT/src/MAGCHK.cob"
-    echo "[BUILD] Moduli approvati reali rilevati in copy/ e src/"
-else
-    COPY_DIR="$ROOT/tests/stubs"
-    MAGTIME_SRC="$ROOT/tests/stubs/MAGTIME.cob"
-    MAGCHK_SRC="$ROOT/tests/stubs/MAGCHK.cob"
-    echo "[BUILD] ATTENZIONE: moduli approvati non presenti in copy/src -> uso stub sintetici in tests/stubs/"
+MODE="auto"
+if [[ $# -gt 0 ]]; then
+    case "$1" in
+        --prod)     MODE="prod" ;;
+        --contract) MODE="contract" ;;
+        --stubs)    MODE="stubs" ;;
+        -h|--help)
+            echo "Uso: $0 [--prod | --contract | --stubs]"
+            echo "  --prod      Build rigorosa di produzione (richiede i 4 originali in copy/ e src/)"
+            echo "  --contract  Build con implementazioni indipendenti del contratto (tests/contract_ref/)"
+            echo "  --stubs     Build con stub minimali legacy (tests/stubs/)"
+            echo "  (nessuno)   Usa gli originali se presenti; altrimenti tests/contract_ref/"
+            exit 0
+            ;;
+        *)
+            echo -e "${RED}[ERROR]${RESET} Opzione sconosciuta: $1" >&2
+            exit 2
+            ;;
+    esac
 fi
 
-echo "[1/5] Compilazione C x86-64 (produzione + test hooks)"
+HAS_REAL=0
+if [[ -f "$ROOT/copy/MAGDEF.cpy" && -f "$ROOT/copy/MAGJRNIF.cpy" && -f "$ROOT/src/MAGTIME.cob" && -f "$ROOT/src/MAGCHK.cob" ]]; then
+    HAS_REAL=1
+fi
+
+if [[ "$MODE" == "prod" ]]; then
+    if [[ "$HAS_REAL" -ne 1 ]]; then
+        echo -e "${RED}[BUILD BLOCKED]${RESET} Modalita' --prod richiede i quattro componenti originali approvati:" >&2
+        for f in "$ROOT/copy/MAGDEF.cpy" "$ROOT/copy/MAGJRNIF.cpy" "$ROOT/src/MAGTIME.cob" "$ROOT/src/MAGCHK.cob"; do
+            [[ -f "$f" ]] || echo "  MANCANTE: ${f#$ROOT/}" >&2
+        done
+        echo "Nessun fallback a tests/contract_ref/ o tests/stubs/ consentito in --prod." >&2
+        exit 1
+    fi
+    RESOLVED="prod"
+elif [[ "$MODE" == "contract" ]]; then
+    RESOLVED="contract"
+elif [[ "$MODE" == "stubs" ]]; then
+    RESOLVED="stubs"
+else
+    if [[ "$HAS_REAL" -eq 1 ]]; then
+        RESOLVED="prod"
+    else
+        RESOLVED="contract"
+    fi
+fi
+
+case "$RESOLVED" in
+    prod)
+        COPY_DIR="$ROOT/copy"
+        MAGTIME_SRC="$ROOT/src/MAGTIME.cob"
+        MAGCHK_SRC="$ROOT/src/MAGCHK.cob"
+        echo -e "${GREEN}[BUILD MODE: PROD]${RESET} Componenti originali approvati rilevati in copy/ e src/ (zero stub)"
+        ;;
+    contract)
+        COPY_DIR="$ROOT/tests/contract_ref"
+        MAGTIME_SRC="$ROOT/tests/contract_ref/MAGTIME.cob"
+        MAGCHK_SRC="$ROOT/tests/contract_ref/MAGCHK.cob"
+        echo -e "${YELLOW}[BUILD MODE: CONTRACT_REF]${RESET} ATTENZIONE: NON e' una build di produzione con gli originali approvati."
+        echo "  Usa implementazioni indipendenti del contratto in tests/contract_ref/"
+        ;;
+    stubs)
+        COPY_DIR="$ROOT/tests/stubs"
+        MAGTIME_SRC="$ROOT/tests/stubs/MAGTIME.cob"
+        MAGCHK_SRC="$ROOT/tests/stubs/MAGCHK.cob"
+        echo -e "${YELLOW}[BUILD MODE: STUBS]${RESET} ATTENZIONE: build legacy con stub minimali in tests/stubs/"
+        ;;
+esac
+
+echo "[1/6] Compilazione C x86-64 (produzione + test hooks)"
 gcc -std=c11 -O2 -Wall -Wextra -Werror -pthread -fPIC \
     -c "$ROOT/src/mag_posix.c" -o "$BUILD/mag_posix.o"
 gcc -std=c11 -O0 -g -Wall -Wextra -Werror -pthread -fPIC \
     -DMAG_POSIX_TEST_HOOKS \
     -c "$ROOT/src/mag_posix.c" -o "$BUILD/mag_posix_test.o"
 
-echo "[2/5] Cross-compilazione C ARM64 (se aarch64-linux-gnu-gcc disponibile)"
+echo "[2/6] Cross-compilazione C ARM64 (se aarch64-linux-gnu-gcc disponibile)"
 if command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
     aarch64-linux-gnu-gcc -std=c11 -O2 -Wall -Wextra -Werror -pthread -fPIC \
         -c "$ROOT/src/mag_posix.c" -o "$BUILD/mag_posix_arm64.o"
@@ -41,30 +99,49 @@ else
     echo "[SKIP] aarch64-linux-gnu-gcc non disponibile"
 fi
 
-echo "[3/5] Compilazione moduli COBOL (produzione + -DTEST-HOOKS -fec=data)"
-cobc -c -free -I "$COPY_DIR" -Wall -O2 "$MAGTIME_SRC" -o "$BUILD/MAGTIME.o"
-cobc -c -free -I "$COPY_DIR" -Wall -O2 "$MAGCHK_SRC"  -o "$BUILD/MAGCHK.o"
-cobc -c -free -I "$COPY_DIR" -Wall -O2 "$ROOT/src/MAGJRN.cob" -o "$BUILD/MAGJRN.o"
-cobc -c -free -I "$COPY_DIR" -Wall -g -fec=data -DTEST-HOOKS \
-    "$ROOT/src/MAGJRN.cob" -o "$BUILD/MAGJRN_test.o"
+echo "[3/6] Compilazione moduli COBOL (produzione + -DTEST-HOOKS -fec=data)"
+(
+    cd "$BUILD"
+    cobc -c -free -I "$COPY_DIR" -Wall -O2 "$MAGTIME_SRC" -o "$BUILD/MAGTIME.o"
+    cobc -c -free -I "$COPY_DIR" -Wall -O2 "$MAGCHK_SRC"  -o "$BUILD/MAGCHK.o"
+    cobc -c -free -I "$COPY_DIR" -Wall -O2 "$ROOT/src/MAGJRN.cob" -o "$BUILD/MAGJRN.o"
+    cobc -c -free -I "$COPY_DIR" -Wall -g -fec=data -DTEST-HOOKS \
+        "$ROOT/src/MAGJRN.cob" -o "$BUILD/MAGJRN_test.o"
+)
 
-echo "[4/5] Collegamento eseguibili COBOL di test"
-cobc -x -free -I "$COPY_DIR" -Wall -O2 \
-    "$ROOT/tests/TESTJRN.cob" \
-    "$BUILD/MAGJRN.o" "$BUILD/MAGTIME.o" "$BUILD/MAGCHK.o" "$BUILD/mag_posix.o" \
-    -lpthread -o "$BUILD/testjrn_prod"
+echo "[4/6] Collegamento eseguibili COBOL di test"
+(
+    cd "$BUILD"
+    cobc -x -free -I "$COPY_DIR" -Wall -O2 \
+        "$ROOT/tests/TESTJRN.cob" \
+        "$BUILD/MAGJRN.o" "$BUILD/MAGTIME.o" "$BUILD/MAGCHK.o" "$BUILD/mag_posix.o" \
+        -lpthread -o "$BUILD/testjrn_prod"
 
-cobc -x -free -I "$COPY_DIR" -Wall -g -fec=data \
-    "$ROOT/tests/TESTJRN.cob" \
-    "$BUILD/MAGJRN_test.o" "$BUILD/MAGTIME.o" "$BUILD/MAGCHK.o" "$BUILD/mag_posix_test.o" \
-    -lpthread -o "$BUILD/testjrn_fi"
+    cobc -x -free -I "$COPY_DIR" -Wall -g -fec=data \
+        "$ROOT/tests/TESTJRN.cob" \
+        "$BUILD/MAGJRN_test.o" "$BUILD/MAGTIME.o" "$BUILD/MAGCHK.o" "$BUILD/mag_posix_test.o" \
+        -lpthread -o "$BUILD/testjrn_fi"
 
-cobc -x -free -I "$COPY_DIR" -Wall -g -fec=data \
-    "$ROOT/tests/test_reg04.cob" \
-    "$BUILD/MAGJRN_test.o" "$BUILD/MAGTIME.o" "$BUILD/MAGCHK.o" "$BUILD/mag_posix_test.o" \
-    -lpthread -o "$BUILD/test_reg04"
+    cobc -x -free -I "$COPY_DIR" -Wall -g -fec=data \
+        "$ROOT/tests/test_reg04.cob" \
+        "$BUILD/MAGJRN_test.o" "$BUILD/MAGTIME.o" "$BUILD/MAGCHK.o" "$BUILD/mag_posix_test.o" \
+        -lpthread -o "$BUILD/test_reg04"
+)
 
-echo "[5/5] Compilazione suite C/POSIX e helper SHA-256"
+echo "[5/6] Compilazione driver di compatibilita' contratti (test_contract_compat)"
+if [[ "$RESOLVED" == "contract" || "$RESOLVED" == "prod" ]]; then
+    (
+        cd "$BUILD"
+        cobc -x -free -I "$COPY_DIR" -Wall -O2 \
+            "$ROOT/tests/test_contract_compat.cob" \
+            "$BUILD/MAGTIME.o" "$BUILD/MAGCHK.o" \
+            -o "$BUILD/test_contract_compat"
+    )
+else
+    echo "[SKIP] test_contract_compat saltato in modalita' --stubs (MAGTIME stub non implementa timezone/rollover)"
+fi
+
+echo "[6/6] Compilazione suite C/POSIX e helper SHA-256"
 gcc -std=c11 -O0 -g -Wall -Wextra -Werror -pthread \
     "$ROOT/tests/test_mag_posix.c" "$BUILD/mag_posix_test.o" \
     -lpthread -o "$BUILD/test_mag_posix"
@@ -90,4 +167,4 @@ gcc -std=c11 -O2 -Wall -Wextra -Werror \
     "$BUILD/test_sha_bounds.c" "$BUILD/mag_posix.o" \
     -lpthread -o "$BUILD/test_sha_bounds"
 
-echo -e "${GREEN}[BUILD OK]${RESET} Tutti gli artefatti compilati in $BUILD"
+echo -e "${GREEN}[BUILD OK]${RESET} Modalita'=$RESOLVED | Artefatti in $BUILD"
