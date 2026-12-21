@@ -176,12 +176,12 @@ Protocollo comune invariato (`K` -> `Q` -> check `soglie.dat` -> append -> `U`),
 - `MAG_LOCK_ACQUIRE`: `F_OFD_SETLK` **obbligatorio** (errore di compilazione se assente; `ENOTSUP` a runtime se non supportato; nessun fallback `F_SETLK`); tabella da 16 slot `(fd, dev, ino, owner)` protetta da `pthread_mutex_t`; `O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW` (mai `O_TRUNC`); verifica post-lock `lstat(path) == fstat(fd)` (`ESTALE`). **Divieto assoluto** di rimuovere o sostituire `magazzino.lock` durante l'uso.
 - `MAG_LOCK_RELEASE`: verifica `pthread_equal(owner, pthread_self())`; libera lo slot prima di restituire l'esito di `close(fd)` (nessuno slot zombie).
 - `MAG_LOCK_SAME_TARGET`: confronta `(st_dev, st_ino)` per supportare percorsi equivalenti e symlink di directory genitore.
-- `MAG_FSYNC_FILE`: apre `O_RDWR | O_CLOEXEC | O_NOFOLLOW` (compatibilita' Linux), rifiuta inode in tabella lock, `fsync` (retry `EINTR`) + `close` verificato.
+- `MAG_FSYNC_FILE`: apre `O_RDWR | O_CLOEXEC | O_NOFOLLOW` (compatibilita' Linux), verifica corrispondenza `(st_dev, st_ino)` pre-open e post-`fsync` (`ESTALE` se mutato), rifiuta inode in tabella lock, `fsync` (retry `EINTR`) + `close` verificato.
 - `MAG_FSYNC_DIR`: `O_RDONLY | O_DIRECTORY | O_CLOEXEC`, `fsync` + `close` verificato.
 - `MAG_RENAME_REPLACE`: `rename()` atomico con sostituzione (solo `movimenti.dat`, `.orfano`, `.rec.tx`).
-- `MAG_RENAME_NOREPLACE`: `renameat2(..., RENAME_NOREPLACE)` (`EEXIST` -> `POSIX_RC_EXISTS=6`); fallback POSIX `link(src, dst)` -> `fsync(dir)` -> `unlink(src)` -> `fsync(dir)` (mai `rename()`).
+- `MAG_RENAME_NOREPLACE`: `renameat2(..., RENAME_NOREPLACE)` (`EEXIST` -> `POSIX_RC_EXISTS=6` se inode diversi); fallback POSIX `link(src, dst)` -> `fsync(dst_dir)` -> `unlink(src)` -> `fsync(src_dir)` (anche su `EOPNOTSUPP`, sincronizzando entrambe le directory se distinte). Idempotente dopo crash post-`link`: se `src` e `dst` esistono entrambi come file regolari sullo stesso `(st_dev, st_ino)`, completa `fsync(dst_dir) -> unlink(src) -> fsync(src_dir)`; se `src` manca (`ENOENT`), non assume mai completamento.
 - `MAG_UNLINK`, `MAG_FILE_EXISTS` (`lstat`).
-- `MAG_SHA256_FILE` (FIPS 180-4 interno) e `MAG_COMPARE_FILES`: verifica pre- e post-lettura (`fstat` + `lstat` su `size`, `mtim`, `ctim`, `dev`, `ino`, `total_read`) -> `ESTALE` su qualsiasi mutazione concorrente.
+- `MAG_SHA256_FILE` (FIPS 180-4 interno) e `MAG_COMPARE_FILES`: verifica pre- e post-lettura (`fstat` + `lstat` su `size`, `mtim`, `ctim`, `dev`, `ino`, `total_read`) -> `ESTALE` su qualsiasi mutazione concorrente. Quando `exp_len >= 0`, `MAG_COMPARE_FILES` richiede `size(path_a) == exp_len` e `size(path_b) >= exp_len`. Limite reale: la protezione da mutazioni in-place di pari dimensione dentro lo stesso tick coarse del kernel (~1–4 ms) resta garantita in via primaria dal lock `F_OFD_SETLK`.
 
 Modello multi-thread: `MAGJRN.cob` usa `WORKING-STORAGE` statica e non e' rientrante tra thread; il chiamante (es. JNI) deve serializzare le chiamate nello stesso processo.
 

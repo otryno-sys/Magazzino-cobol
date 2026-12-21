@@ -78,3 +78,16 @@ cobc -x -free -I copy -Wall -g -fec=data \
    - `renameat2(..., RENAME_NOREPLACE)` per gli archivi `.001..999` (e `link -> fsync -> unlink -> fsync` in `T-REN-FB-*`).
 4. **Suite completa `MAGJRN_TESTS.md`:** eseguire `3.1–3.14` (inclusi `T-CONC-01..07` su 2+ processi e `T-FI-*` sulla build `-DTEST-HOOKS`, oltre a `T-FI-PROD` sulla build di produzione).
 5. **Misura prestazioni (`T-PERF-01/02`):** registrare i tempi con 100, 1.000 e 5.000 movimenti su Linux x86-64 e ARM64.
+
+## 6. Script automatici di build e regressione
+
+```bash
+# Compilazione (x86-64 prod + test-hooks + cross-compilazione ARM64 se disponibile)
+./scripts/build.sh
+
+# Build + suite completa C/POSIX + strace + T-REG-04 (-fec=data) + regressione/FI/concorrenza
+./scripts/run_tests.sh
+```
+
+`scripts/build.sh` rileva automaticamente i quattro componenti approvati in `copy/` e `src/`. Se non ancora presenti, utilizza gli stub sintetici separati in `tests/stubs/` segnalandolo esplicitamente in console.
+

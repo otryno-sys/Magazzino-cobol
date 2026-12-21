@@ -28,3 +28,13 @@ Moduli invariati: `copy/MAGDEF.cpy` (v0.2), `copy/MAGJRNIF.cpy` (v0.1), `src/MAG
 - **`DEF-06` (P2):** In `SCAN-THRESHOLDS`: aggiunta validazione UTC su `WS-UNIT(46:14)`, controllo progressivo su coda `soglie.dat` (>= 9 byte), valorizzazione `WS-TAIL-LEN` e `FILL-STATE` in `DO-APPEND`/`DO-VERIFY` su `RC-JOURNAL-PARTIAL`.
 - **`DEF-09` / `RISK-03` (P2/P3):** Rifiuto di byte `0x00` in `JRQ-DIR` (`DIR_NON_VALIDA`); diagnostica POSIX con `ERR=<errno>` con segno; controllo `FILE STATUS` su `CLOSE` di `JRN-FILE` e `THR-FILE`; rimossa variabile inutilizzata `WS-EXP-SEQ`.
 - **`SPEC-01` / `SPEC-04` (P2/P3):** Aggiornate `docs/MAGJRN_SPEC.md` (inclusa procedura di recupero manuale blindata) e `docs/MAGJRN_TESTS.md` (rimosso riferimento a checksum inesistente in `T-THR-02`, aggiunti `T-REG-*`, `T-TX-*`, `T-ORF-*`, `T-ARC-*`, `T-FI-*`, `T-ERR-*`, `T-POS-*`, `T-REN-FB-*`, `T-SHA-*`).
+
+## Correzioni Fase 2 (post-audit `AUDIT_MAGJRN_v0.2.md`)
+
+- **`AUD-01` (CRITICO):** In `RECOVER-COMMITTED`, rimosso il forzamento a `RC-OK` in caso di fallimento di `ARCHIVE-FILE`: il manifest `COMMITTED` e `.prerecupero` restano intatti e viene restituito l'errore reale (`RC-IO-ERROR`) per consentire un retry sicuro senza blocchi silenziosi.
+- **`AUD-02` (ALTO):** Resa atomica `BACKUP-WRITE` tramite file temporaneo esclusivo `movimenti.dat.prerecupero.tmp` -> `fsync` -> confronto byte-per-byte e `SHA-256` -> `MAG_RENAME_NOREPLACE` -> `fsync(dir)` -> `VERIFY-BACKUP-EXACT`, con ganci FI `B03`, `B04`, `B04A`, `B04B`, `B05`.
+- **`AUD-03` / `AUD-06` (ALTO/MEDIO):** In `MAG_RENAME_NOREPLACE`, resa idempotente la ripresa post-`link` solo quando `src` e `dst` esistono entrambi come file regolari sullo stesso `(st_dev, st_ino)`; sincronizzate entrambe le directory padre se distinte; aggiunto `EOPNOTSUPP` al trigger del fallback.
+- **`AUD-04` / `AUD-08` (ALTO/MEDIO):** In `PARSE-ONE-BLOCK`, validati numericamente e nei limiti `WS-LEN3` (`1..170`) e `WS-LEN9` (`1..32000`) prima della conversione in `WS-DLEN`; abilitato payload binario length-prefixed anche nei blocchi `#ORFANO` in coerenza con `TX-FRAG`.
+- **`AUD-05` (ALTO):** In `RECOVER-COMMITTING`, `RECOVER-PREPARED` e `RECOVER-ROLLING-BACK`, verificati esplicitamente `WS-RC = RC-JOURNAL-PARTIAL`, `WS-NREC`, `WS-TAIL-LEN` e `WS-LAST-CHK` dopo `SCAN-ALT`.
+- **`AUD-07` / `AUD-09` / `AUD-10` / `AUD-12` (MEDIO/BASSO):** Esteso `CHECK-TRACES` a `.prerecupero.tmp`, `.rec.tx.tmp` e `.orfano.001..999`; anticipato `MANIFEST-LOAD` in `DO-HISTORY` e `DO-QUERY`; aggiunta verifica `(st_dev, st_ino)` pre/post-`fsync` in `MAG_FSYNC_FILE`; differenziati i prefissi `BACKUP=` / `ORFANO=` in `ARCHIVE-FILE`.
+
