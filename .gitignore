@@ -3,3 +3,12 @@ build/
 *.so
 *.tmp
 __pycache__/
+android/local.properties
+android/.gradle/
+android/app/build/
+android/app/.cxx/
+android/third_party/
+android/native-deps/
+android/app/src/main/cpp/generated/
+android/dist/
+*.apk
