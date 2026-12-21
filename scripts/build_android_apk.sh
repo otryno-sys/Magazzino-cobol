@@ -8,7 +8,7 @@ NDK_DIR="${ANDROID_NDK_HOME:-$ANDROID_SDK/ndk/$NDK_VERSION}"
 BUILD_TOOLS="$ANDROID_SDK/build-tools/35.0.0"
 TC="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64"
 DIST="$ROOT/android/dist"
-OUT_APK="$DIST/MAGJRN-Android-Alpha-0.1-arm64-v8a.apk"
+OUT_APK="$DIST/${APK_OUT_NAME:-MAGJRN-Android-Alpha-0.2-arm64-v8a.apk}"
 
 MODE_FLAG="${1:-}"
 
