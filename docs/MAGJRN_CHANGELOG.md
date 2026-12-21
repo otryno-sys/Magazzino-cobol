@@ -65,6 +65,14 @@ Moduli invariati: `copy/MAGDEF.cpy` (v0.2), `copy/MAGJRNIF.cpy` (v0.1), `src/MAG
 - **App Android Alpha 0.1 (`android/`):** UI minimale framework puro (`MainActivity.java`) con tab `Giacenze`, `Movimento`, `Storico`, `Integrità`, barra diagnostica verde/rossa, log tecnico, `allowBackup=false`, allineamento pagine 16 KB (`LOAD 0x4000`). APK prodotta: `android/dist/MAGJRN-Android-Alpha-0.1-arm64-v8a.apk` (692 KB, firmata v2, `zipalign` OK).
 - **Verifiche e kit dispositivo:** `scripts/test_android_host_jni.sh` (`27/27 PASS` inclusi `SIGKILL`, 10/10 hook FI e `prlimit --fsize=100`), `scripts/test_arm64_qemu.sh` (`62/62` C/POSIX + `15/15` selftest COBOL AArch64), `scripts/android_device_test.sh` + `magjrn_android_selftest_arm64` pronti per smartphone fisico. Dettagli in `docs/ANDROID_ALPHA_0.1_REPORT.md`.
 
+## MAGJRN Android Alpha 0.2 — Restyling «Computer 1959» (branch `ui/MAGJRN-1959-console`)
+
+- **Motore invariato byte-per-byte:** nessuna modifica a `src/MAGJRN.cob`, `src/mag_posix.c`, `tests/contract_ref/`, `tests/stubs/`, `android/app/src/main/cpp/`, `core/` o `nativebridge/` rispetto ad Alpha 0.1 (`checkpoint/alpha-0.1` su `8f7d717`).
+- **Componenti hardware custom (`ui/console/`):** introdotti `ConsolePalette`, `LampIndicatorView` (spie circolari `Canvas` con alone tenue e animazione discreta), `RegisterStripView` (bit reali `JRS-SEQ` e `JRS-RC`), `ConsolePanelView` (pannelli con rivetti e targhetta incisa), `PhysicalKeyButton` (tasti fisici `>= 48dp`) e `ConsoleSwitchRow`.
+- **Nuova console `MainActivity.java` e risorse:** tema scuro IBM 7090 (`styles.xml`, `strings.xml`, `ic_launcher.xml`), edge-to-edge con `WindowInsets` (`systemBars`/`displayCutout`/`ime`), tastiera moduli 2×3, 6 schermate (`QUADRO`, `GIACENZE`, `MOVIMENTI`, `STORICO`, `INTEGRITA`, `DIAGNOSTICA`), conferme esplicite per operazioni `A` e `R`.
+- **Versionamento e consegna:** `versionCode 2` (`0.2-alpha-1959`), `scripts/build_android_apk.sh` aggiornato per produrre `MAGJRN-Android-Alpha-0.2-arm64-v8a.apk` (724 KB, v2 signed, 16 KB aligned) senza sovrascrivere gli artefatti Alpha 0.1. Dettagli in `docs/ANDROID_ALPHA_0.2_UI_REPORT.md`.
+
+
 
 
 
