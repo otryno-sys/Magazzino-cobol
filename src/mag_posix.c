@@ -676,6 +676,12 @@ void MAG_FSYNC_FILE(const char *path, const int32_t *path_len,
         *out_errno = EINVAL;
         return;
     }
+    if (fst.st_dev != st.st_dev || fst.st_ino != st.st_ino) {
+        close(fd);
+        *out_rc = POSIX_RC_IOERR;
+        *out_errno = ESTALE;
+        return;
+    }
     if (is_inode_locked(fst.st_dev, fst.st_ino)) {
         close(fd);
         *out_rc = POSIX_RC_INVAL;
@@ -689,6 +695,17 @@ void MAG_FSYNC_FILE(const char *path, const int32_t *path_len,
         *out_rc = POSIX_RC_IOERR;
         *out_errno = err;
         return;
+    }
+
+    {
+        struct stat st_after;
+        if (lstat(cpath, &st_after) != 0 || S_ISLNK(st_after.st_mode) ||
+            st_after.st_dev != fst.st_dev || st_after.st_ino != fst.st_ino) {
+            (void)close(fd);
+            *out_rc = POSIX_RC_IOERR;
+            *out_errno = ESTALE;
+            return;
+        }
     }
 
 #ifdef MAG_POSIX_TEST_HOOKS
@@ -810,19 +827,38 @@ void MAG_RENAME_REPLACE(const char *src, const int32_t *slen,
 /* ------------------------------------------------------------
  * 7. MAG_RENAME_NOREPLACE
  *    Primaria: renameat2(..., RENAME_NOREPLACE)
- *    Fallback: link(src, dst) -> fsync(dir) -> unlink(src) -> fsync(dir)
+ *    Fallback: link(src, dst) -> fsync(dst_dir) -> unlink(src) -> fsync(src_dir)
+ *    Idempotenza (AUD-03): se csrc e cdst esistono entrambi come file regolari
+ *    e puntano allo stesso (st_dev, st_ino) (es. crash post-link), completa
+ *    fsync(dst_dir) -> unlink(csrc) -> fsync(src_dir). Se inode diversi,
+ *    restituisce sempre POSIX_RC_EXISTS (EEXIST).
  * ------------------------------------------------------------ */
+static int same_regular_inode(const char *csrc, const char *cdst) {
+    struct stat st_s, st_d;
+    if (lstat(csrc, &st_s) != 0 || lstat(cdst, &st_d) != 0) {
+        return 0;
+    }
+    if (!S_ISREG(st_s.st_mode) || !S_ISREG(st_d.st_mode)) {
+        return 0;
+    }
+    return (st_s.st_dev == st_d.st_dev && st_s.st_ino == st_d.st_ino) ? 1 : 0;
+}
+
 void MAG_RENAME_NOREPLACE(const char *src, const int32_t *slen,
                           const char *dst, const int32_t *dlen,
                           int32_t *out_rc, int32_t *out_errno) {
     char csrc[MAG_PATH_MAX];
     char cdst[MAG_PATH_MAX];
-    char parent[MAG_PATH_MAX];
+    char dst_parent[MAG_PATH_MAX];
+    char src_parent[MAG_PATH_MAX];
     struct stat st;
     long rrc;
-    int dir_fd;
+    int dst_dir_fd = -1;
+    int src_dir_fd = -1;
+    int same_parent = 1;
     int close_err = 0;
     int force_fallback = 0;
+    int already_linked = 0;
 
     *out_rc = POSIX_RC_INVAL;
     *out_errno = EINVAL;
@@ -873,11 +909,15 @@ void MAG_RENAME_NOREPLACE(const char *src, const int32_t *slen,
             return;
         }
         if (errno == EEXIST) {
-            *out_rc = POSIX_RC_EXISTS;
-            *out_errno = EEXIST;
-            return;
-        }
-        if (errno != ENOSYS && errno != EINVAL) {
+            if (same_regular_inode(csrc, cdst)) {
+                /* Ripresa idempotente di un link() interrotto prima di unlink() */
+                already_linked = 1;
+            } else {
+                *out_rc = POSIX_RC_EXISTS;
+                *out_errno = EEXIST;
+                return;
+            }
+        } else if (errno != ENOSYS && errno != EINVAL && errno != EOPNOTSUPP) {
             *out_rc = POSIX_RC_IOERR;
             *out_errno = errno;
             return;
@@ -885,31 +925,56 @@ void MAG_RENAME_NOREPLACE(const char *src, const int32_t *slen,
 #endif
     }
 
-    /* Fallback atomico senza sovrascrittura con doppio fsync della directory */
-    extract_parent_dir(cdst, parent, sizeof(parent));
-    dir_fd = open(parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (dir_fd < 0) {
+    /* Fallback atomico senza sovrascrittura con fsync delle directory coinvolte */
+    extract_parent_dir(cdst, dst_parent, sizeof(dst_parent));
+    extract_parent_dir(csrc, src_parent, sizeof(src_parent));
+    same_parent = (strcmp(dst_parent, src_parent) == 0);
+
+    dst_dir_fd = open(dst_parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dst_dir_fd < 0) {
         *out_rc = POSIX_RC_IOERR;
         *out_errno = errno;
         return;
     }
-
-    if (link(csrc, cdst) != 0) {
-        int err = errno;
-        (void)close(dir_fd);
-        if (err == EEXIST) {
-            *out_rc = POSIX_RC_EXISTS;
-            *out_errno = EEXIST;
-        } else {
+    if (!same_parent) {
+        src_dir_fd = open(src_parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (src_dir_fd < 0) {
+            int err = errno;
+            (void)close(dst_dir_fd);
             *out_rc = POSIX_RC_IOERR;
             *out_errno = err;
+            return;
         }
-        return;
+    }
+
+    if (!already_linked) {
+        if (link(csrc, cdst) != 0) {
+            int err = errno;
+            if (err == EEXIST && same_regular_inode(csrc, cdst)) {
+                already_linked = 1;
+            } else {
+                (void)close(dst_dir_fd);
+                if (!same_parent) {
+                    (void)close(src_dir_fd);
+                }
+                if (err == EEXIST) {
+                    *out_rc = POSIX_RC_EXISTS;
+                    *out_errno = EEXIST;
+                } else {
+                    *out_rc = POSIX_RC_IOERR;
+                    *out_errno = err;
+                }
+                return;
+            }
+        }
     }
 
 #ifdef MAG_POSIX_TEST_HOOKS
     if (test_hook_matches("RENAME_NOREPLACE_FB_AFTER_LINK")) {
-        (void)close(dir_fd);
+        (void)close(dst_dir_fd);
+        if (!same_parent) {
+            (void)close(src_dir_fd);
+        }
         *out_rc = POSIX_RC_IOERR;
         *out_errno = EIO;
         return;
@@ -917,9 +982,12 @@ void MAG_RENAME_NOREPLACE(const char *src, const int32_t *slen,
 #endif
 
     /* Primo fsync: rende durevole dst prima di rimuovere src */
-    if (fsync_fd_retry(dir_fd) != 0) {
+    if (fsync_fd_retry(dst_dir_fd) != 0) {
         int err = errno;
-        (void)close(dir_fd);
+        (void)close(dst_dir_fd);
+        if (!same_parent) {
+            (void)close(src_dir_fd);
+        }
         *out_rc = POSIX_RC_IOERR;
         *out_errno = err;
         return;
@@ -927,7 +995,10 @@ void MAG_RENAME_NOREPLACE(const char *src, const int32_t *slen,
 
 #ifdef MAG_POSIX_TEST_HOOKS
     if (test_hook_matches("RENAME_NOREPLACE_FB_AFTER_FSYNC1")) {
-        (void)close(dir_fd);
+        (void)close(dst_dir_fd);
+        if (!same_parent) {
+            (void)close(src_dir_fd);
+        }
         *out_rc = POSIX_RC_IOERR;
         *out_errno = EIO;
         return;
@@ -936,7 +1007,10 @@ void MAG_RENAME_NOREPLACE(const char *src, const int32_t *slen,
 
     if (unlink(csrc) != 0) {
         int err = errno;
-        (void)close(dir_fd);
+        (void)close(dst_dir_fd);
+        if (!same_parent) {
+            (void)close(src_dir_fd);
+        }
         *out_rc = POSIX_RC_IOERR;
         *out_errno = err;
         return;
@@ -944,7 +1018,10 @@ void MAG_RENAME_NOREPLACE(const char *src, const int32_t *slen,
 
 #ifdef MAG_POSIX_TEST_HOOKS
     if (test_hook_matches("RENAME_NOREPLACE_FB_AFTER_UNLINK")) {
-        (void)close(dir_fd);
+        (void)close(dst_dir_fd);
+        if (!same_parent) {
+            (void)close(src_dir_fd);
+        }
         *out_rc = POSIX_RC_IOERR;
         *out_errno = EIO;
         return;
@@ -952,15 +1029,26 @@ void MAG_RENAME_NOREPLACE(const char *src, const int32_t *slen,
 #endif
 
     /* Secondo fsync: rende durevole la rimozione di src */
-    if (fsync_fd_retry(dir_fd) != 0) {
+    if (fsync_fd_retry(same_parent ? dst_dir_fd : src_dir_fd) != 0) {
         int err = errno;
-        (void)close(dir_fd);
+        (void)close(dst_dir_fd);
+        if (!same_parent) {
+            (void)close(src_dir_fd);
+        }
         *out_rc = POSIX_RC_IOERR;
         *out_errno = err;
         return;
     }
 
-    if (close_fd_checked(dir_fd, &close_err) != 0) {
+    if (close_fd_checked(dst_dir_fd, &close_err) != 0) {
+        if (!same_parent) {
+            (void)close(src_dir_fd);
+        }
+        *out_rc = POSIX_RC_IOERR;
+        *out_errno = close_err;
+        return;
+    }
+    if (!same_parent && close_fd_checked(src_dir_fd, &close_err) != 0) {
         *out_rc = POSIX_RC_IOERR;
         *out_errno = close_err;
         return;
