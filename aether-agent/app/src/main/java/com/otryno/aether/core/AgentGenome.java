@@ -19,6 +19,7 @@ public class AgentGenome {
     public double mathPriorityWeight;
     public double memoryPriorityWeight;
     public double planningPriorityWeight;
+    public double webSearchPriorityWeight;
     public String systemPrompt;
     public List<HeuristicRule> rules;
     public double lastScore;
@@ -31,6 +32,7 @@ public class AgentGenome {
         this.mathPriorityWeight = 0.55;
         this.memoryPriorityWeight = 0.50;
         this.planningPriorityWeight = 0.45;
+        this.webSearchPriorityWeight = 0.55;
         this.systemPrompt = "Sei Aether, un agente sperimentale locale su smartphone. "
                 + "Rispondi in italiano in modo chiaro, conciso e basato sui fatti in memoria. "
                 + "Se un compito richiede più passi, scomponilo in azioni verificabili.";
@@ -47,6 +49,7 @@ public class AgentGenome {
         g.rules.add(new HeuristicRule("r_plan_basic", "piano", "PLAN", 0.60, true));
         g.rules.add(new HeuristicRule("r_time_basic", "che ora", "TIME", 0.80, true));
         g.rules.add(new HeuristicRule("r_self_basic", "migliorati", "EVOLVE", 0.70, true));
+        g.rules.add(new HeuristicRule("r_web_basic", "cerca online", "WEB_SEARCH", 0.78, true));
         return g;
     }
 
@@ -59,6 +62,7 @@ public class AgentGenome {
         c.mathPriorityWeight = this.mathPriorityWeight;
         c.memoryPriorityWeight = this.memoryPriorityWeight;
         c.planningPriorityWeight = this.planningPriorityWeight;
+        c.webSearchPriorityWeight = this.webSearchPriorityWeight;
         c.systemPrompt = this.systemPrompt;
         c.lastScore = this.lastScore;
         c.rules = new ArrayList<>();
@@ -87,6 +91,7 @@ public class AgentGenome {
         obj.put("mathPriorityWeight", mathPriorityWeight);
         obj.put("memoryPriorityWeight", memoryPriorityWeight);
         obj.put("planningPriorityWeight", planningPriorityWeight);
+        obj.put("webSearchPriorityWeight", webSearchPriorityWeight);
         obj.put("systemPrompt", systemPrompt);
         obj.put("lastScore", lastScore);
         JSONArray arr = new JSONArray();
@@ -106,6 +111,7 @@ public class AgentGenome {
         g.mathPriorityWeight = obj.optDouble("mathPriorityWeight", 0.55);
         g.memoryPriorityWeight = obj.optDouble("memoryPriorityWeight", 0.50);
         g.planningPriorityWeight = obj.optDouble("planningPriorityWeight", 0.45);
+        g.webSearchPriorityWeight = obj.optDouble("webSearchPriorityWeight", 0.55);
         g.systemPrompt = obj.optString("systemPrompt", g.systemPrompt);
         g.lastScore = obj.optDouble("lastScore", 0.0);
         g.rules = new ArrayList<>();

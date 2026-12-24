@@ -56,13 +56,27 @@ public class BenchmarkSuite {
             new TestCase("evo_01", "migliorati con un ciclo di test", "EVOLVE"),
             new TestCase("evo_02", "avvia evoluzione del genoma", "EVOLVE"),
             new TestCase("evo_03", "esegui benchmark locale", "EVOLVE"),
+            new TestCase("web_01", "cerca online storia di roma", "WEB_SEARCH"),
+            new TestCase("web_02", "cos'è una rete neurale", "WEB_SEARCH"),
+            new TestCase("web_03", "chi è Alan Turing", "WEB_SEARCH"),
+            new TestCase("web_04", "informazioni su intelligenza artificiale", "WEB_SEARCH"),
             new TestCase("chat_01", "ciao come stai oggi", "CHAT")
     );
 
     public static EvalResult evaluate(AgentGenome genome) {
+        return evaluate(genome, null);
+    }
+
+    public static EvalResult evaluate(AgentGenome genome, MemoryStore memory) {
+        List<TestCase> allCases = new ArrayList<>(CASES);
+        if (memory != null) {
+            for (MemoryStore.CustomBenchmark cb : memory.getCustomBenchmarks()) {
+                allCases.add(new TestCase("custom_" + cb.id, cb.input, cb.expectedIntent));
+            }
+        }
         int passed = 0;
         List<TestCase> failed = new ArrayList<>();
-        for (TestCase tc : CASES) {
+        for (TestCase tc : allCases) {
             String predicted = LocalRuleBrain.classifyIntent(tc.input, genome);
             if (tc.expectedIntent.equals(predicted)) {
                 passed++;
@@ -70,8 +84,8 @@ public class BenchmarkSuite {
                 failed.add(tc);
             }
         }
-        double score = CASES.isEmpty() ? 0.0 : (100.0 * passed / CASES.size());
-        return new EvalResult(score, passed, CASES.size(), failed);
+        double score = allCases.isEmpty() ? 0.0 : (100.0 * passed / allCases.size());
+        return new EvalResult(score, passed, allCases.size(), failed);
     }
 
     public static List<TestCase> getCases() {

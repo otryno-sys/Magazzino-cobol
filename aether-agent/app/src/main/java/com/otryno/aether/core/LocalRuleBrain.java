@@ -43,6 +43,7 @@ public class LocalRuleBrain {
                     score *= (0.7 + genome.memoryPriorityWeight);
                 }
                 if ("PLAN".equals(rule.intent)) score *= (0.7 + genome.planningPriorityWeight);
+                if ("WEB_SEARCH".equals(rule.intent)) score *= (0.7 + genome.webSearchPriorityWeight);
                 if (score > bestScore) {
                     bestScore = score;
                     bestIntent = rule.intent;
@@ -53,12 +54,20 @@ public class LocalRuleBrain {
     }
 
     public static Response respond(String userInput, AgentGenome genome, MemoryStore memory) {
+        return respond(userInput, genome, memory, null);
+    }
+
+    public static Response respond(String userInput, AgentGenome genome, MemoryStore memory, BrainConfig config) {
         String trimmed = userInput.trim();
         String lower = trimmed.toLowerCase(Locale.ITALIAN);
+        boolean webEnabled = config == null || config.webSearchEnabled;
 
         if (lower.equals("/help")) {
             return new Response(
                     "Comandi rapidi:\n"
+                            + "• /web <tema> — ricerca online (Wikipedia / DuckDuckGo)\n"
+                            + "• /learn <tema> — cerca online e salva in memoria SQLite\n"
+                            + "• /addbench <INTENT> | <frase> — aggiunge un caso al benchmark\n"
                             + "• ricorda che <fatto>  — salva in memoria SQLite\n"
                             + "• cosa ricordi di <tema> — cerca in memoria\n"
                             + "• calcola (12+8)*3     — calcolo locale\n"
@@ -71,11 +80,12 @@ public class LocalRuleBrain {
         }
 
         if (lower.equals("/bench")) {
-            BenchmarkSuite.EvalResult r = BenchmarkSuite.evaluate(genome);
+            BenchmarkSuite.EvalResult r = BenchmarkSuite.evaluate(genome, memory);
             return new Response(
                     String.format(Locale.ITALIAN,
-                            "Benchmark genoma v%d: %.1f%% (%d/%d casi superati, %d falliti).",
-                            genome.version, r.scorePercent, r.passed, r.total, r.failedCases.size()),
+                            "Benchmark genoma v%d: %.1f%% (%d/%d casi superati, %d falliti, %d custom).",
+                            genome.version, r.scorePercent, r.passed, r.total,
+                            r.failedCases.size(), memory.getCustomBenchmarks().size()),
                     "EVOLVE", "LOCAL", 0
             );
         }
@@ -83,16 +93,81 @@ public class LocalRuleBrain {
         if (lower.equals("/stats")) {
             int facts = memory.getAllFacts().size();
             int gens = memory.getEvolutionHistory(200).size();
+            int customBench = memory.getCustomBenchmarks().size();
             int rules = genome.rules.size();
             return new Response(
                     String.format(Locale.ITALIAN,
-                            "Stato Aether:\n• Genoma attivo: v%d (ultimo score %.1f%%)\n• Regole euristiche: %d\n• Fatti in memoria: %d\n• Cicli evoluzione registrati: %d",
-                            genome.version, genome.lastScore, rules, facts, gens),
+                            "Stato Aether:\n• Genoma attivo: v%d (ultimo score %.1f%%)\n• Regole euristiche: %d\n• Fatti in memoria: %d\n• Benchmark custom: %d\n• Cicli evoluzione registrati: %d\n• Ricerca online: %s",
+                            genome.version, genome.lastScore, rules, facts, customBench, gens,
+                            webEnabled ? "ATTIVA" : "OFF"),
                     "STATS", "LOCAL", facts
             );
         }
 
+        if (lower.startsWith("/addbench ")) {
+            String body = trimmed.substring(10).trim();
+            int sep = body.indexOf('|');
+            if (sep <= 0 || sep >= body.length() - 1) {
+                return new Response(
+                        "Formato: /addbench INTENT | frase di esempio\n"
+                                + "Intent validi: MATH, SAVE_MEMORY, RECALL_MEMORY, PLAN, TIME, EVOLVE, WEB_SEARCH, CHAT",
+                        "HELP", "LOCAL", 0
+                );
+            }
+            String intentName = body.substring(0, sep).trim().toUpperCase(Locale.ITALIAN);
+            String phrase = body.substring(sep + 1).trim();
+            long id = memory.addCustomBenchmark(phrase, intentName, "USER");
+            if (id > 0) {
+                return new Response(
+                        "Nuovo caso benchmark aggiunto (#" + id + "): [" + intentName + "] \"" + phrase + "\"\n"
+                                + "Ora vai in 'Evoluzione' per testare e migliorare il genoma!",
+                        "EVOLVE", "LOCAL", 1
+                );
+            }
+            return new Response("Questo caso è già presente nel benchmark.", "EVOLVE", "LOCAL", 0);
+        }
+
+        if (lower.startsWith("/learn ")) {
+            if (!webEnabled) {
+                return new Response("La ricerca online è disattivata. Attivala nella scheda 'Cervello'.", "WEB_SEARCH", "LOCAL", 0);
+            }
+            String topic = WebSearchTool.cleanQuery(trimmed);
+            List<WebSearchTool.SearchResult> results = WebSearchTool.search(topic, 2);
+            if (results.isEmpty()) {
+                return new Response("Nessun risultato trovato online per \"" + topic + "\".", "WEB_SEARCH", "WEB", 0);
+            }
+            WebSearchTool.SearchResult top = results.get(0);
+            String factText = top.title + ": " + top.snippet;
+            memory.addFact(factText, "web:" + topic);
+            return new Response(
+                    "Appreso dal web e salvato in memoria [" + top.source + "]:\n• " + factText
+                            + (top.url != null && !top.url.isEmpty() ? "\nFonte: " + top.url : ""),
+                    "WEB_SEARCH", "WEB_LEARN", 1
+            );
+        }
+
+        if (lower.startsWith("/web ")) {
+            if (!webEnabled) {
+                return new Response("La ricerca online è disattivata. Attivala nella scheda 'Cervello'.", "WEB_SEARCH", "LOCAL", 0);
+            }
+            String topic = WebSearchTool.cleanQuery(trimmed);
+            List<WebSearchTool.SearchResult> results = WebSearchTool.search(topic, 3);
+            return new Response(WebSearchTool.formatResults(topic, results), "WEB_SEARCH", "WEB", 0);
+        }
+
         String intent = classifyIntent(trimmed, genome);
+
+        if ("WEB_SEARCH".equals(intent)) {
+            if (!webEnabled) {
+                return new Response("Ho riconosciuto una ricerca online, ma l'opzione è disattivata in 'Cervello'.", intent, "LOCAL", 0);
+            }
+            String topic = WebSearchTool.cleanQuery(trimmed);
+            List<WebSearchTool.SearchResult> results = WebSearchTool.search(topic, 3);
+            if (!results.isEmpty()) {
+                return new Response(WebSearchTool.formatResults(topic, results), intent, "WEB", 0);
+            }
+            return new Response("Nessun risultato trovato online per \"" + topic + "\".", intent, "WEB", 0);
+        }
 
         if ("MATH".equals(intent)) {
             String mathInput = trimmed.replaceAll("(?i)\\be\\b", "+");

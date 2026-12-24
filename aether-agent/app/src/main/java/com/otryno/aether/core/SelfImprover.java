@@ -22,6 +22,21 @@ public class SelfImprover {
             "ti", "si", "ci", "vi", "è", "sono", "come", "oggi", "adesso", "locale", "base"
     ));
 
+    private static final String[] SEED_TOPICS = {
+            "apprendimento automatico",
+            "algoritmo genetico",
+            "rete neurale artificiale",
+            "elaborazione del linguaggio naturale",
+            "ragionamento automatico",
+            "sistemi multi-agente",
+            "apprendimento per rinforzo",
+            "trasformatore intelligenza artificiale",
+            "memoria associativa",
+            "meta-apprendimento",
+            "logica fuzzy",
+            "albero di decisione"
+    };
+
     public static class CycleOutcome {
         public final int generation;
         public final double scoreBefore;
@@ -45,7 +60,7 @@ public class SelfImprover {
 
     public static CycleOutcome runSingleCycle(MemoryStore memory, BrainConfig brainConfig) {
         AgentGenome current = memory.getActiveGenome();
-        BenchmarkSuite.EvalResult baseEval = BenchmarkSuite.evaluate(current);
+        BenchmarkSuite.EvalResult baseEval = BenchmarkSuite.evaluate(current, memory);
         current.lastScore = baseEval.scorePercent;
         int gen = memory.getNextGenerationNumber();
 
@@ -86,18 +101,48 @@ public class SelfImprover {
                 mutationNote = "Nuova regola [" + proposed.pattern + " -> " + proposed.intent
                         + "] su caso fallito " + target.id;
             } else {
-                // Parameter perturbation fallback
                 candidate.recallThreshold = clamp(candidate.recallThreshold + (RNG.nextBoolean() ? -0.02 : 0.02), 0.15, 0.50);
                 candidate.ruleConfidenceBoost = clamp(candidate.ruleConfidenceBoost + 0.02, 0.05, 0.40);
                 mutationNote = "Ottimizzazione parametri (soglia memoria / boost confidenza)";
             }
+        } else if (brainConfig.webSearchEnabled && brainConfig.webAutoLearn) {
+            // Genome hit 100%: explore online to acquire a new fact AND expand the benchmark suite!
+            String topic = SEED_TOPICS[RNG.nextInt(SEED_TOPICS.length)];
+            try {
+                java.util.List<WebSearchTool.SearchResult> webRes = WebSearchTool.search(topic, 1);
+                if (!webRes.isEmpty()) {
+                    WebSearchTool.SearchResult top = webRes.get(0);
+                    String learnedFact = top.title + ": " + top.snippet;
+                    memory.addFact(learnedFact, "auto-web:" + topic);
+                    String newPhrase = "spiegami " + topic;
+                    long benchId = memory.addCustomBenchmark(newPhrase, "WEB_SEARCH", "AUTO_WEB");
+                    provider = "WEB_LEARN";
+                    String finalSummary;
+                    if (benchId > 0) {
+                        finalSummary = "ESPANSIONE WEB: appreso \"" + top.title + "\" [" + top.source
+                                + "] e aggiunto nuovo caso benchmark \"" + newPhrase + "\"";
+                    } else {
+                        finalSummary = "ESPANSIONE WEB: aggiornata conoscenza su \"" + top.title + "\" [" + top.source + "]";
+                    }
+                    BenchmarkSuite.EvalResult afterExp = BenchmarkSuite.evaluate(current, memory);
+                    current.lastScore = afterExp.scorePercent;
+                    memory.saveActiveGenome(current);
+                    memory.logEvolution(gen, current.version, baseEval.scorePercent, afterExp.scorePercent,
+                            true, finalSummary, provider);
+                    return new CycleOutcome(gen, baseEval.scorePercent, afterExp.scorePercent,
+                            true, current.version, finalSummary, provider);
+                }
+            } catch (Exception ignored) {
+                // Fall back to safe parameter tuning if offline.
+            }
+            candidate.recallThreshold = clamp(candidate.recallThreshold + (RNG.nextBoolean() ? -0.01 : 0.01), 0.18, 0.45);
+            mutationNote = "Benchmark al 100% (offline): micro-taratura soglia memoria";
         } else {
-            // Already 100%: try tuning retrieval threshold safely without regressing benchmark.
             candidate.recallThreshold = clamp(candidate.recallThreshold + (RNG.nextBoolean() ? -0.01 : 0.01), 0.18, 0.45);
             mutationNote = "Benchmark già al 100%: micro-taratura soglia memoria";
         }
 
-        BenchmarkSuite.EvalResult candEval = BenchmarkSuite.evaluate(candidate);
+        BenchmarkSuite.EvalResult candEval = BenchmarkSuite.evaluate(candidate, memory);
         boolean accepted = candEval.scorePercent > baseEval.scorePercent;
 
         String finalSummary;
@@ -109,7 +154,6 @@ public class SelfImprover {
             finalSummary = "ACCETTATA (+ " + String.format(Locale.ITALIAN, "%.1f", candEval.scorePercent - baseEval.scorePercent)
                     + "%): " + mutationNote;
         } else {
-            // Keep current genome active, persist its verified score.
             memory.saveActiveGenome(current);
             finalVersion = current.version;
             finalSummary = "SCARTATA (nessun miglioramento): " + mutationNote;

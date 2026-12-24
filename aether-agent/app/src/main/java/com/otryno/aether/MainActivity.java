@@ -14,6 +14,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
@@ -76,6 +77,8 @@ public class MainActivity extends Activity {
     private EditText endpointInput;
     private EditText modelInput;
     private EditText apiKeyInput;
+    private CheckBox webSearchCheck;
+    private CheckBox webAutoLearnCheck;
 
     private View[] tabViews = new View[4];
     private int currentTab = 0;
@@ -97,7 +100,7 @@ public class MainActivity extends Activity {
         header.setPadding(dp(16), dp(14), dp(16), dp(12));
 
         TextView title = new TextView(this);
-        title.setText("AETHER CORE  v0.1");
+        title.setText("AETHER CORE  v0.2");
         title.setTextColor(C_TEXT);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
         title.setTypeface(Typeface.DEFAULT_BOLD);
@@ -297,7 +300,7 @@ public class MainActivity extends Activity {
                         source = "API_ERR";
                     }
                 } else {
-                    LocalRuleBrain.Response local = LocalRuleBrain.respond(msg, genome, memory);
+                    LocalRuleBrain.Response local = LocalRuleBrain.respond(msg, genome, memory, brainConfig);
                     // In HYBRID mode, forward open-ended CHAT messages to remote/local LLM server if available.
                     if (canTryRemote && "CHAT".equals(local.intent)) {
                         try {
@@ -473,7 +476,7 @@ public class MainActivity extends Activity {
 
     private void runBenchmarkOnly() {
         AgentGenome g = memory.getActiveGenome();
-        BenchmarkSuite.EvalResult r = BenchmarkSuite.evaluate(g);
+        BenchmarkSuite.EvalResult r = BenchmarkSuite.evaluate(g, memory);
         g.lastScore = r.scorePercent;
         memory.saveActiveGenome(g);
         Toast.makeText(this,
@@ -498,7 +501,7 @@ public class MainActivity extends Activity {
                     @Override
                     public void run() {
                         Toast.makeText(MainActivity.this,
-                                "Completato: " + acc + "/" + count + " mutazioni accettate.",
+                                "Completato: " + acc + "/" + count + " mutazioni/espansioni accettate.",
                                 Toast.LENGTH_LONG).show();
                         refreshEvolutionTab();
                         updateHeader();
@@ -531,14 +534,17 @@ public class MainActivity extends Activity {
 
     private void refreshEvolutionTab() {
         AgentGenome g = memory.getActiveGenome();
-        BenchmarkSuite.EvalResult r = BenchmarkSuite.evaluate(g);
+        BenchmarkSuite.EvalResult r = BenchmarkSuite.evaluate(g, memory);
+        int customCount = memory.getCustomBenchmarks().size();
         evoStatusText.setText(String.format(Locale.ITALIAN,
                 "Genoma attivo: v%d (parent v%d)\n"
-                        + "Benchmark attuale: %.1f%% (%d/%d casi superati)\n"
+                        + "Benchmark attuale: %.1f%% (%d/%d casi • %d espansi/custom)\n"
                         + "Regole euristiche attive: %d\n"
-                        + "Soglia memoria: %.2f  •  Boost confidenza: %.2f",
-                g.version, g.parentVersion, r.scorePercent, r.passed, r.total,
-                g.rules.size(), g.recallThreshold, g.ruleConfidenceBoost));
+                        + "Auto-apprendimento web: %s  •  Soglia memoria: %.2f",
+                g.version, g.parentVersion, r.scorePercent, r.passed, r.total, customCount,
+                g.rules.size(),
+                (brainConfig.webSearchEnabled && brainConfig.webAutoLearn) ? "ON" : "OFF",
+                g.recallThreshold));
 
         evoLogContainer.removeAllViews();
         List<MemoryStore.EvolutionRecord> logs = memory.getEvolutionHistory(25);
@@ -780,6 +786,23 @@ public class MainActivity extends Activity {
         modelInput = addLabeledField(col, "Nome Modello", brainConfig.model, false);
         apiKeyInput = addLabeledField(col, "API Key (opzionale per server locale Termux)", brainConfig.apiKey, true);
 
+        webSearchCheck = new CheckBox(this);
+        webSearchCheck.setText("Consenti ricerche online (Wikipedia / DuckDuckGo, senza API key)");
+        webSearchCheck.setTextColor(C_TEXT);
+        webSearchCheck.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        webSearchCheck.setChecked(brainConfig.webSearchEnabled);
+        LinearLayout.LayoutParams wp1 = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        wp1.topMargin = dp(12);
+        col.addView(webSearchCheck, wp1);
+
+        webAutoLearnCheck = new CheckBox(this);
+        webAutoLearnCheck.setText("Auto-apprendimento web durante l'evoluzione (al 100%)");
+        webAutoLearnCheck.setTextColor(C_TEXT);
+        webAutoLearnCheck.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        webAutoLearnCheck.setChecked(brainConfig.webAutoLearn);
+        col.addView(webAutoLearnCheck);
+
         Button saveBtn = makePrimaryButton("Salva Configurazione", C_GREEN);
         LinearLayout.LayoutParams sp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(44));
@@ -795,7 +818,9 @@ public class MainActivity extends Activity {
                         mode,
                         endpointInput.getText().toString().trim(),
                         modelInput.getText().toString().trim(),
-                        apiKeyInput.getText().toString().trim()
+                        apiKeyInput.getText().toString().trim(),
+                        webSearchCheck.isChecked(),
+                        webAutoLearnCheck.isChecked()
                 );
                 brainConfig.save(MainActivity.this);
                 updateHeader();

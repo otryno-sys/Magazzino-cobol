@@ -23,7 +23,23 @@ import java.util.Set;
  */
 public class MemoryStore extends SQLiteOpenHelper {
     private static final String DB_NAME = "aether_agent.db";
-    private static final int DB_VERSION = 1;
+    private static final int DB_VERSION = 2;
+
+    public static class CustomBenchmark {
+        public long id;
+        public String input;
+        public String expectedIntent;
+        public String origin;
+        public long createdAt;
+
+        public CustomBenchmark(long id, String input, String expectedIntent, String origin, long createdAt) {
+            this.id = id;
+            this.input = input;
+            this.expectedIntent = expectedIntent;
+            this.origin = origin;
+            this.createdAt = createdAt;
+        }
+    }
 
     public static class Fact {
         public long id;
@@ -116,6 +132,13 @@ public class MemoryStore extends SQLiteOpenHelper {
                 + "provider TEXT NOT NULL, "
                 + "created_at INTEGER NOT NULL)");
 
+        db.execSQL("CREATE TABLE IF NOT EXISTS custom_benchmarks ("
+                + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                + "input TEXT NOT NULL UNIQUE, "
+                + "expected_intent TEXT NOT NULL, "
+                + "origin TEXT DEFAULT 'USER', "
+                + "created_at INTEGER NOT NULL)");
+
         try {
             AgentGenome def = AgentGenome.createDefault();
             ContentValues cv = new ContentValues();
@@ -132,7 +155,41 @@ public class MemoryStore extends SQLiteOpenHelper {
 
     @Override
     public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
-        // Future migrations go here without losing user memory.
+        if (oldVersion < 2) {
+            db.execSQL("CREATE TABLE IF NOT EXISTS custom_benchmarks ("
+                    + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                    + "input TEXT NOT NULL UNIQUE, "
+                    + "expected_intent TEXT NOT NULL, "
+                    + "origin TEXT DEFAULT 'USER', "
+                    + "created_at INTEGER NOT NULL)");
+        }
+    }
+
+    public long addCustomBenchmark(String input, String expectedIntent, String origin) {
+        if (input == null || input.trim().isEmpty() || expectedIntent == null || expectedIntent.trim().isEmpty()) {
+            return -1;
+        }
+        ContentValues cv = new ContentValues();
+        cv.put("input", input.trim());
+        cv.put("expected_intent", expectedIntent.trim().toUpperCase());
+        cv.put("origin", origin == null ? "USER" : origin);
+        cv.put("created_at", System.currentTimeMillis());
+        return getWritableDatabase().insertWithOnConflict("custom_benchmarks", null, cv, SQLiteDatabase.CONFLICT_IGNORE);
+    }
+
+    public List<CustomBenchmark> getCustomBenchmarks() {
+        List<CustomBenchmark> out = new ArrayList<>();
+        try (Cursor c = getReadableDatabase().rawQuery(
+                "SELECT id, input, expected_intent, origin, created_at FROM custom_benchmarks ORDER BY id DESC", null)) {
+            while (c.moveToNext()) {
+                out.add(new CustomBenchmark(c.getLong(0), c.getString(1), c.getString(2), c.getString(3), c.getLong(4)));
+            }
+        }
+        return out;
+    }
+
+    public void deleteCustomBenchmark(long id) {
+        getWritableDatabase().delete("custom_benchmarks", "id = ?", new String[]{String.valueOf(id)});
     }
 
     public long addFact(String text, String tags) {
@@ -395,6 +452,17 @@ public class MemoryStore extends SQLiteOpenHelper {
             evoArr.put(eo);
         }
         root.put("evolutionLog", evoArr);
+
+        JSONArray cbArr = new JSONArray();
+        for (CustomBenchmark cb : getCustomBenchmarks()) {
+            JSONObject cbo = new JSONObject();
+            cbo.put("id", cb.id);
+            cbo.put("input", cb.input);
+            cbo.put("expectedIntent", cb.expectedIntent);
+            cbo.put("origin", cb.origin);
+            cbArr.put(cbo);
+        }
+        root.put("customBenchmarks", cbArr);
         return root.toString(2);
     }
 }
