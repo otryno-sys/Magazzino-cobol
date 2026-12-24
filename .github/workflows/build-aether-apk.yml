@@ -9,6 +9,9 @@ on:
       - ".github/workflows/build-aether-apk.yml"
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-apk:
     runs-on: ubuntu-latest
@@ -29,10 +32,28 @@ jobs:
 
       - name: Build debug APK
         working-directory: aether-agent
-        run: gradle assembleDebug --no-daemon
+        run: |
+          gradle assembleDebug --no-daemon
+          cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/AetherAgent-v0.1.0-alpha-arm64-debug.apk
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: AetherAgent-arm64-debug-apk
-          path: aether-agent/app/build/outputs/apk/debug/app-debug.apk
+          path: aether-agent/app/build/outputs/apk/debug/AetherAgent-v0.1.0-alpha-arm64-debug.apk
+
+      - name: Publish pre-release with direct APK link
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="aether-v0.1.0-alpha"
+          APK="aether-agent/app/build/outputs/apk/debug/AetherAgent-v0.1.0-alpha-arm64-debug.apk"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK" --clobber
+          else
+            gh release create "$TAG" "$APK" \
+              --target exp/mobile-agent \
+              --prerelease \
+              --title "Aether Agent v0.1.0-alpha (Android arm64)" \
+              --notes "Prima build sperimentale Android arm64-v8a del branch exp/mobile-agent, completamente distaccata da Magazzino-cobol."
+          fi
