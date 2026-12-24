@@ -46,6 +46,42 @@ class LocalNeuralModelAdapter(
         return resp
     }
 
+    fun generateStream(
+        model: ModelEntry,
+        systemPrompt: String,
+        userPrompt: String,
+        maxTokens: Int = 256,
+        temperature: Float = 0.3f,
+        cancelSignal: () -> Boolean = { false },
+        onToken: (String) -> Unit
+    ): Pair<ModelResponse, InferenceStats> {
+        val record = repository.get(model.modelId)
+            ?: return ModelResponse(
+                ok = false,
+                text = "Modello locale '${model.modelId}' non registrato in ModelRepository.",
+                providerLabel = "J-MOD:LOCAL_CORE_MISSING",
+                latencyMs = 0L
+            ) to InferenceStats()
+        if (record.state != LocalModelState.READY_UNLOADED && record.state != LocalModelState.LOADED) {
+            return ModelResponse(
+                ok = false,
+                text = "Modello '${record.spec.displayName}' non pronto (stato: ${record.state}).",
+                providerLabel = "J-MOD:LOCAL_CORE_NOT_READY",
+                latencyMs = 0L
+            ) to InferenceStats()
+        }
+        val req = InferenceRequest(
+            modelId = record.spec.id,
+            systemPrompt = systemPrompt,
+            userPrompt = userPrompt,
+            maxTokens = maxTokens,
+            temperature = temperature,
+            contextWindow = record.spec.defaultContextTokens,
+            cancelSignal = cancelSignal
+        )
+        return engine.generateStream(req, onToken)
+    }
+
     override fun testConnection(model: ModelEntry, apiKey: String): ConnectionCheck {
         val caps = engine.capabilities()
         if (!caps.nativeLibraryLoaded) {

@@ -30,14 +30,19 @@ class LocalModelManagerTest {
     }
 
     @Test
-    fun candidateCatalog_startsNotDownloadedWithPendingHashes() {
+    fun candidateCatalog_startsNotDownloaded_withVerified1_5bAndPending3b() {
         val all = repository.listAll()
         assertTrue(all.size >= 2)
         all.forEach { record ->
             assertEquals(LocalModelState.NOT_DOWNLOADED, record.state)
-            assertEquals(ModelRepository.HASH_PENDING, record.spec.expectedSha256)
             assertFalse(record.isLicenseAccepted())
         }
+        val m15 = repository.get("qwen2.5-1.5b-instruct-q4_k_m")!!
+        assertEquals(64, m15.spec.expectedSha256.length)
+        assertEquals(1_117_320_736L, m15.spec.expectedSizeBytes)
+
+        val m3 = repository.get("qwen2.5-3b-instruct-q4_k_m")!!
+        assertEquals(ModelRepository.HASH_PENDING, m3.spec.expectedSha256)
     }
 
     @Test
@@ -45,11 +50,11 @@ class LocalModelManagerTest {
         val manager = LocalModelManager(tempDir, repository, stubEngine) { 10_000_000_000L }
 
         // 1. Default candidate has unaccepted license
-        assertFalse(manager.preflightDownloadCheck("qwen2.5-1.5b-instruct-q4_k_m").ok)
+        assertFalse(manager.preflightDownloadCheck("qwen2.5-3b-instruct-q4_k_m").ok)
 
-        // 2. Accept license -> still blocked by PENDING_VERIFICATION hash
-        assertTrue(repository.acceptLicense("qwen2.5-1.5b-instruct-q4_k_m"))
-        val pendingHashRes = manager.preflightDownloadCheck("qwen2.5-1.5b-instruct-q4_k_m")
+        // 2. Accept license on 3B -> still blocked by PENDING_VERIFICATION hash
+        assertTrue(repository.acceptLicense("qwen2.5-3b-instruct-q4_k_m"))
+        val pendingHashRes = manager.preflightDownloadCheck("qwen2.5-3b-instruct-q4_k_m")
         assertFalse(pendingHashRes.ok)
         assertTrue(pendingHashRes.message.contains("SHA-256"))
 

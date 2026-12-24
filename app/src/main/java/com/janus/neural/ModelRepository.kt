@@ -113,13 +113,13 @@ class ModelRepository {
                 quantization = "Q4_K_M",
                 fileName = "qwen2.5-1.5b-instruct-q4_k_m.gguf",
                 downloadUrl = "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf",
-                expectedSizeBytes = 1_117_000_000L, // stima prudenziale ~1.04 GiB
-                expectedSha256 = HASH_PENDING,
+                expectedSizeBytes = 1_117_320_736L, // verificato da API ufficiale Hugging Face
+                expectedSha256 = "6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e",
                 estimatedRamMb = 1800L,
                 defaultContextTokens = 2048,
-                licenseName = "Apache 2.0 (verificare card ufficiale prima del download)",
+                licenseName = "Apache-2.0 (verificato su card ufficiale Qwen/Qwen2.5-1.5B-Instruct-GGUF)",
                 licenseUrl = "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF",
-                provenanceNote = "Candidato smoke test Fase 2b (non ancora scaricato).",
+                provenanceNote = "Metadati e SHA-256 verificati via Hugging Face API il 2026-12-24 (non ancora scaricato sul dispositivo).",
                 isSmokeTestCandidate = true
             ),
             LocalModelSpec(

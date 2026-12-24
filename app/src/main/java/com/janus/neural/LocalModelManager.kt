@@ -83,6 +83,80 @@ class LocalModelManager(
         File(File(modelsRootDir, spec.id), "${spec.fileName}.part")
 
     /**
+     * Resumable HTTPS download into a .part file (uses HTTP Range header when a partial file exists),
+     * followed by mandatory SHA-256 verification and atomic promotion to the final .gguf path.
+     * Supports cooperative cancellation without discarding valid downloaded bytes.
+     */
+    fun downloadModel(
+        modelId: String,
+        onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit = { _, _ -> },
+        isCancelled: () -> Boolean = { false }
+    ): ModelOpResult {
+        val preflight = preflightDownloadCheck(modelId)
+        if (!preflight.ok) return preflight
+
+        val record = repository.get(modelId)
+            ?: return ModelOpResult(false, "Modello '$modelId' non presente nel catalogo.")
+        val spec = record.spec
+        val part = partFileFor(spec)
+        part.parentFile?.mkdirs()
+
+        val existingBytes = if (part.exists()) part.length() else 0L
+        repository.updateState(modelId, LocalModelState.DOWNLOADING)
+
+        var conn: java.net.HttpURLConnection? = null
+        try {
+            val url = URL(spec.downloadUrl)
+            conn = (url.openConnection() as java.net.HttpURLConnection).apply {
+                instanceFollowRedirects = true
+                connectTimeout = 15000
+                readTimeout = 30000
+                if (existingBytes > 0L) {
+                    setRequestProperty("Range", "bytes=$existingBytes-")
+                }
+            }
+            val code = conn.responseCode
+            val resume = (code == java.net.HttpURLConnection.HTTP_PARTIAL && existingBytes > 0L)
+            if (code != java.net.HttpURLConnection.HTTP_OK && !resume) {
+                val msg = "Download fallito: HTTP $code"
+                repository.updateState(modelId, LocalModelState.NOT_DOWNLOADED, lastError = msg)
+                return ModelOpResult(false, msg)
+            }
+
+            val startOffset = if (resume) existingBytes else 0L
+            val contentLen = conn.contentLengthLong
+            val totalBytes = if (contentLen > 0L) startOffset + contentLen else spec.expectedSizeBytes
+            var downloaded = startOffset
+
+            java.io.RandomAccessFile(part, "rw").use { raf ->
+                if (resume) raf.seek(startOffset) else raf.setLength(0L)
+                conn.inputStream.use { input ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        if (isCancelled()) {
+                            repository.updateState(modelId, LocalModelState.NOT_DOWNLOADED, lastError = "Download annullato (riprendibile)")
+                            return ModelOpResult(false, "Download annullato: parziale salvato ($downloaded byte).", part.absolutePath)
+                        }
+                        val read = input.read(buf)
+                        if (read <= 0) break
+                        raf.write(buf, 0, read)
+                        downloaded += read
+                        onProgress(downloaded, totalBytes)
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            val msg = "Errore download: ${e.message ?: "errore di rete"}"
+            repository.updateState(modelId, LocalModelState.NOT_DOWNLOADED, lastError = msg)
+            return ModelOpResult(false, msg)
+        } finally {
+            conn?.disconnect()
+        }
+
+        return verifyAndInstallStagedFile(modelId, part)
+    }
+
+    /**
      * Verifies a staged .part file against the expected SHA-256 hash and promotes it atomically
      * to the final .gguf path ONLY if the hash matches. Deletes the corrupt .part file on mismatch.
      */
