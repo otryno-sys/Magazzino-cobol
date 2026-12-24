@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <instrumentation
+        android:name="com.janus.neural.LlamaCppRuntimeInstrumentation"
+        android:targetPackage="com.janus.core.debug"
+        android:label="JANUS Phase 1 JNI Runtime Validation" />
+</manifest>
