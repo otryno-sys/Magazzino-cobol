@@ -5,9 +5,16 @@ import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
+ * Callback interface invoked from JNI on every complete UTF-8 text chunk generated.
+ */
+interface TokenStreamCallback {
+    fun onToken(piece: String)
+}
+
+/**
  * Android JNI wrapper around libjanus_llama.so (pinned llama.cpp CPU baseline, arm64-v8a).
- * Phase 1 scope: verifies native lifecycle, initialization/release, error handling, and
- * strict input validation. Does NOT bundle or download any GGUF model.
+ * Phase 2B: real GGUF loading, streaming token generation, cooperative cancellation,
+ * duplicate-load prevention, and safe resource release.
  */
 class LlamaCppEngine : NeuralCoreEngine {
 
@@ -18,6 +25,7 @@ class LlamaCppEngine : NeuralCoreEngine {
     private val cancelFlag = AtomicBoolean(false)
     private var loadedModelId: String? = null
     private var loadedModelPath: String? = null
+    private var loadedContextSize: Int = 0
 
     override fun capabilities(): NeuralCoreCapabilities {
         val loaded = nativeLibLoaded
@@ -71,17 +79,24 @@ class LlamaCppEngine : NeuralCoreEngine {
             return LoadResult(false, "Estensione non valida: atteso file .gguf")
         }
 
+        // Prevent duplicate loading of the exact same model and context size.
+        if (loadedModelId == modelId && loadedModelPath == cleanPath && loadedContextSize == config.contextSize) {
+            return LoadResult(true, "Modello già caricato (istanza riutilizzata).", modelId)
+        }
+
         // Release any previous model before loading a new one (single-model RAM discipline).
         if (loadedModelId != null) {
             nativeUnloadModel()
             loadedModelId = null
             loadedModelPath = null
+            loadedContextSize = 0
         }
 
         val err = nativeLoadModel(cleanPath, config.contextSize, config.threads, config.batchSize, config.useMmap)
         return if (err.isEmpty()) {
             loadedModelId = modelId
             loadedModelPath = cleanPath
+            loadedContextSize = config.contextSize
             LoadResult(true, "Modello caricato via llama.cpp JNI.", modelId)
         } else {
             LoadResult(false, "Errore caricamento nativo: $err")
@@ -95,6 +110,7 @@ class LlamaCppEngine : NeuralCoreEngine {
             }
             loadedModelId = null
             loadedModelPath = null
+            loadedContextSize = 0
         }
     }
 
@@ -118,16 +134,80 @@ class LlamaCppEngine : NeuralCoreEngine {
         cancelFlag.set(false)
         if (request.cancelSignal()) {
             return ModelResponse(false, "Inferenza annullata prima dell'avvio.", "LLAMACPP:CANCELLED", 0L) to
-                InferenceStats(cancelled = true)
+                InferenceStats(backendUsed = ComputeBackend.CPU, cancelled = true)
         }
 
-        // Phase 1 boundary: real token generation is only exercised in Phase 2 with a verified GGUF model.
-        return ModelResponse(
-            ok = false,
-            text = "Inferenza neurale non abilitata in Fase 1 (nessun modello GGUF integrato o verificato).",
-            providerLabel = "LLAMACPP:PHASE1_NO_MODEL",
-            latencyMs = 0L
+        val outputBuilder = StringBuilder()
+        val cb = object : TokenStreamCallback {
+            override fun onToken(piece: String) {
+                if (cancelFlag.get() || request.cancelSignal()) {
+                    nativeCancel()
+                    return
+                }
+                outputBuilder.append(piece)
+                onToken(piece)
+            }
+        }
+
+        val metrics = runCatching {
+            nativeGenerateStream(
+                request.systemPrompt,
+                request.userPrompt,
+                request.maxTokens,
+                request.temperature,
+                cb
+            )
+        }.getOrNull() ?: return ModelResponse(
+            false,
+            "Errore interno durante nativeGenerateStream.",
+            "LLAMACPP:NATIVE_ERROR",
+            0L
         ) to InferenceStats(backendUsed = ComputeBackend.CPU)
+
+        if (metrics.size < 5) {
+            return ModelResponse(false, "Risposta metriche JNI incompleta.", "LLAMACPP:NATIVE_ERROR", 0L) to
+                InferenceStats(backendUsed = ComputeBackend.CPU)
+        }
+
+        val status = metrics[0]
+        val promptToks = metrics[1].toInt()
+        val genToks = metrics[2].toInt()
+        val ttftMs = metrics[3]
+        val totalMs = metrics[4]
+        val genDurationMs = (totalMs - ttftMs).coerceAtLeast(1L)
+        val tps = if (genToks > 0) (genToks * 1000.0) / genDurationMs else 0.0
+        val peakRamMb = (Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory()) / (1024L * 1024L)
+
+        val stats = InferenceStats(
+            promptTokens = promptToks,
+            generatedTokens = genToks,
+            ttftMs = ttftMs,
+            tokensPerSec = tps,
+            peakRamMb = peakRamMb,
+            backendUsed = ComputeBackend.CPU,
+            cancelled = status == 1L
+        )
+
+        return when (status) {
+            0L -> ModelResponse(
+                ok = true,
+                text = outputBuilder.toString().trim(),
+                providerLabel = "LLAMACPP:LOCAL (${request.modelId})",
+                latencyMs = totalMs
+            ) to stats
+            1L -> ModelResponse(
+                ok = false,
+                text = outputBuilder.toString().trim(),
+                providerLabel = "LLAMACPP:CANCELLED",
+                latencyMs = totalMs
+            ) to stats
+            else -> ModelResponse(
+                ok = false,
+                text = "Errore durante la generazione locale via llama.cpp.",
+                providerLabel = "LLAMACPP:GENERATION_ERROR",
+                latencyMs = totalMs
+            ) to stats
+        }
     }
 
     override fun cancelCurrent() {
@@ -156,6 +236,13 @@ class LlamaCppEngine : NeuralCoreEngine {
         batchSize: Int,
         useMmap: Boolean
     ): String
+    private external fun nativeGenerateStream(
+        systemPrompt: String,
+        userPrompt: String,
+        maxTokens: Int,
+        temperature: Float,
+        callback: TokenStreamCallback
+    ): LongArray
     private external fun nativeUnloadModel()
     private external fun nativeCancel()
     private external fun nativeShutdown()
