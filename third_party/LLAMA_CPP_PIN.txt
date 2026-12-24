@@ -1,0 +1,7 @@
+repository=https://github.com/ggml-org/llama.cpp.git
+commit=5f85959287ca8e7e9bdeff2b03508be33e384010
+date=2026-12-24
+subject=ggml : add HGGC backend (#34899)
+license=MIT
+path=third_party/llama.cpp
+note=Exact pinned revision for JANUS Phase 1 JNI build (no floating branch/tag refs).
