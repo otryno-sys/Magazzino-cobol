@@ -28,19 +28,27 @@ class GovernanceEngine(
         return updated
     }
 
-    fun requestApproval(module: String, title: String, description: String, changeType: String): String {
-        val id = db.addApprovalRequest(module, title, description, changeType)
+    fun requestApproval(
+        module: String,
+        title: String,
+        description: String,
+        changeType: String,
+        payloadJson: String = ""
+    ): String {
+        val id = db.addApprovalRequest(module, title, description, changeType, payloadJson)
         obs.audit("J-GOV", "Richiesta approvazione [$id] da $module: $title ($changeType)")
         return id
     }
 
+    fun getApproval(requestId: String): ApprovalRequest? = db.getApproval(requestId)
+
     fun listApprovals(): List<ApprovalRequest> = db.getApprovals()
 
-    fun decideByHuman(requestId: String, approved: Boolean): Boolean {
-        val ok = db.decideApproval(requestId, approved)
+    fun decideByHuman(requestId: String, approved: Boolean, decidedBy: String = "Utente"): Boolean {
+        val ok = db.decideApproval(requestId, approved, decidedBy)
         if (ok) {
             val state = if (approved) "APPROVATA" else "RIFIUTATA"
-            obs.audit("J-GOV", "Richiesta [$requestId] $state dall'utente")
+            obs.audit("J-GOV", "Richiesta [$requestId] $state da $decidedBy (stato sincronizzato)")
         }
         return ok
     }
