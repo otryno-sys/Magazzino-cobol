@@ -38,6 +38,16 @@ class MemoryEngine(
 
     fun exportBackupJson(): String = db.exportBackupJson()
 
+    fun importBackupJson(rawJson: String, explicitReplaceConfirmed: Boolean): com.janus.storage.RestoreReport {
+        val report = db.importBackupJson(rawJson, explicitReplaceConfirmed)
+        if (report.ok) {
+            obs.audit("J-MEM", report.message)
+        } else {
+            obs.warn("J-MEM", "Tentativo di ripristino fallito: ${report.message}")
+        }
+        return report
+    }
+
     fun findRelevantContext(query: String, limit: Int = 4): List<MemoryEntry> {
         val words = query.lowercase().split(Regex("[^a-z0-9àèéìòù]+")).filter { it.length >= 3 }.toSet()
         if (words.isEmpty()) return emptyList()

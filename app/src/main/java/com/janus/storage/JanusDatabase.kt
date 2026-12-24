@@ -108,7 +108,10 @@ class JanusDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
                 description TEXT NOT NULL,
                 change_type TEXT NOT NULL,
                 status TEXT NOT NULL,
-                created_at INTEGER NOT NULL
+                created_at INTEGER NOT NULL,
+                payload_json TEXT NOT NULL DEFAULT '',
+                decided_at INTEGER NOT NULL DEFAULT 0,
+                decided_by TEXT NOT NULL DEFAULT ''
             )
         """.trimIndent())
 
@@ -119,7 +122,10 @@ class JanusDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
                 rationale TEXT NOT NULL,
                 scope TEXT NOT NULL,
                 status TEXT NOT NULL,
-                created_at INTEGER NOT NULL
+                created_at INTEGER NOT NULL,
+                approval_id TEXT DEFAULT NULL,
+                decided_at INTEGER NOT NULL DEFAULT 0,
+                decided_by TEXT NOT NULL DEFAULT ''
             )
         """.trimIndent())
 
@@ -159,7 +165,14 @@ class JanusDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        // Non-destructive future migrations preserve user memories, genome, and governance history.
+        if (oldVersion < 2) {
+            runCatching { db.execSQL("ALTER TABLE governance_approvals ADD COLUMN payload_json TEXT NOT NULL DEFAULT ''") }
+            runCatching { db.execSQL("ALTER TABLE governance_approvals ADD COLUMN decided_at INTEGER NOT NULL DEFAULT 0") }
+            runCatching { db.execSQL("ALTER TABLE governance_approvals ADD COLUMN decided_by TEXT NOT NULL DEFAULT ''") }
+            runCatching { db.execSQL("ALTER TABLE evolution_proposals ADD COLUMN approval_id TEXT DEFAULT NULL") }
+            runCatching { db.execSQL("ALTER TABLE evolution_proposals ADD COLUMN decided_at INTEGER NOT NULL DEFAULT 0") }
+            runCatching { db.execSQL("ALTER TABLE evolution_proposals ADD COLUMN decided_by TEXT NOT NULL DEFAULT ''") }
+        }
     }
 
     private fun seedInitialState(db: SQLiteDatabase) {
@@ -564,7 +577,13 @@ class JanusDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
         }
     }
 
-    fun addApprovalRequest(module: String, title: String, description: String, changeType: String): String {
+    fun addApprovalRequest(
+        module: String,
+        title: String,
+        description: String,
+        changeType: String,
+        payloadJson: String = ""
+    ): String {
         val id = "apr_${UUID.randomUUID().toString().take(8)}"
         writableDatabase.insert("governance_approvals", null, ContentValues().apply {
             put("id", id)
@@ -574,18 +593,41 @@ class JanusDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
             put("change_type", changeType)
             put("status", "PENDING")
             put("created_at", System.currentTimeMillis())
+            put("payload_json", payloadJson)
+            put("decided_at", 0L)
+            put("decided_by", "")
         })
         return id
     }
 
+    fun getApproval(id: String): ApprovalRequest? {
+        readableDatabase.rawQuery(
+            "SELECT id, module, title, description, change_type, status, created_at, payload_json, decided_at, decided_by FROM governance_approvals WHERE id = ?",
+            arrayOf(id)
+        ).use { c ->
+            if (c.moveToFirst()) {
+                return ApprovalRequest(
+                    c.getString(0), c.getString(1), c.getString(2), c.getString(3),
+                    c.getString(4), c.getString(5), c.getLong(6),
+                    c.getString(7) ?: "", c.getLong(8), c.getString(9) ?: ""
+                )
+            }
+        }
+        return null
+    }
+
     fun getApprovals(): List<ApprovalRequest> {
         val out = mutableListOf<ApprovalRequest>()
-        readableDatabase.rawQuery("SELECT * FROM governance_approvals ORDER BY created_at DESC", null).use { c ->
+        readableDatabase.rawQuery(
+            "SELECT id, module, title, description, change_type, status, created_at, payload_json, decided_at, decided_by FROM governance_approvals ORDER BY created_at DESC",
+            null
+        ).use { c ->
             while (c.moveToNext()) {
                 out.add(
                     ApprovalRequest(
                         c.getString(0), c.getString(1), c.getString(2), c.getString(3),
-                        c.getString(4), c.getString(5), c.getLong(6)
+                        c.getString(4), c.getString(5), c.getLong(6),
+                        c.getString(7) ?: "", c.getLong(8), c.getString(9) ?: ""
                     )
                 )
             }
@@ -593,18 +635,52 @@ class JanusDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
         return out
     }
 
-    fun decideApproval(id: String, approved: Boolean): Boolean {
+    fun decideApproval(id: String, approved: Boolean, decidedBy: String = "Utente"): Boolean {
         val status = if (approved) "APPROVED" else "REJECTED"
-        return writableDatabase.update(
-            "governance_approvals",
-            ContentValues().apply { put("status", status) },
-            "id = ? AND status = 'PENDING'",
-            arrayOf(id)
-        ) > 0
+        val now = System.currentTimeMillis()
+        val db = writableDatabase
+        db.beginTransaction()
+        return try {
+            val updated = db.update(
+                "governance_approvals",
+                ContentValues().apply {
+                    put("status", status)
+                    put("decided_at", now)
+                    put("decided_by", decidedBy)
+                },
+                "id = ? AND status = 'PENDING'",
+                arrayOf(id)
+            )
+            if (updated > 0) {
+                // Keep linked J-EVO proposal strictly synchronized with J-GOV decision.
+                db.update(
+                    "evolution_proposals",
+                    ContentValues().apply {
+                        put("status", status)
+                        put("decided_at", now)
+                        put("decided_by", decidedBy)
+                    },
+                    "approval_id = ?",
+                    arrayOf(id)
+                )
+                db.setTransactionSuccessful()
+                true
+            } else {
+                false
+            }
+        } finally {
+            db.endTransaction()
+        }
     }
 
     // ---------- J-EVO ----------
-    fun addEvolutionProposal(title: String, rationale: String, scope: String, status: String): String {
+    fun addEvolutionProposal(
+        title: String,
+        rationale: String,
+        scope: String,
+        status: String,
+        approvalId: String? = null
+    ): String {
         val id = "evo_${UUID.randomUUID().toString().take(8)}"
         writableDatabase.insert("evolution_proposals", null, ContentValues().apply {
             put("id", id)
@@ -613,15 +689,28 @@ class JanusDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
             put("scope", scope)
             put("status", status)
             put("created_at", System.currentTimeMillis())
+            if (approvalId != null) put("approval_id", approvalId) else putNull("approval_id")
+            put("decided_at", 0L)
+            put("decided_by", "")
         })
         return id
     }
 
     fun getEvolutionProposals(): List<EvolutionProposal> {
         val out = mutableListOf<EvolutionProposal>()
-        readableDatabase.rawQuery("SELECT * FROM evolution_proposals ORDER BY created_at DESC", null).use { c ->
+        readableDatabase.rawQuery(
+            "SELECT id, title, rationale, scope, status, created_at, approval_id, decided_at, decided_by FROM evolution_proposals ORDER BY created_at DESC",
+            null
+        ).use { c ->
             while (c.moveToNext()) {
-                out.add(EvolutionProposal(c.getString(0), c.getString(1), c.getString(2), c.getString(3), c.getString(4), c.getLong(5)))
+                out.add(
+                    EvolutionProposal(
+                        c.getString(0), c.getString(1), c.getString(2), c.getString(3),
+                        c.getString(4), c.getLong(5),
+                        if (c.isNull(6)) null else c.getString(6),
+                        c.getLong(7), c.getString(8) ?: ""
+                    )
+                )
             }
         }
         return out
@@ -696,23 +785,28 @@ class JanusDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
         writableDatabase.delete("conversations", null, null)
     }
 
-    // ---------- Full Backup Export (JSON, zero credentials) ----------
+    // ---------- Full 11-Table Backup Export (JSON, zero credentials) ----------
     fun exportBackupJson(): String {
         val root = JSONObject()
         root.put("system", "JANUS")
-        root.put("version", "0.1.0")
+        root.put("version", "0.1.1")
+        root.put("schemaVersion", BackupCodec.SCHEMA_VERSION)
         root.put("exportedAt", System.currentTimeMillis())
 
-        val idn = getCurrentIdentity()
-        root.put("identity", JSONObject().apply {
-            put("version", idn.version)
-            put("name", idn.name)
-            put("fullName", idn.fullName)
-            put("principles", idn.principles)
-            put("autonomyPolicy", idn.autonomyPolicy)
-            put("approvedBy", idn.approvedBy)
-        })
+        // 1. identity_versions
+        val idnArr = JSONArray()
+        readableDatabase.rawQuery("SELECT version, name, full_name, principles, autonomy_policy, approved_by, updated_at FROM identity_versions ORDER BY version ASC", null).use { c ->
+            while (c.moveToNext()) {
+                idnArr.put(JSONObject().apply {
+                    put("version", c.getInt(0)); put("name", c.getString(1)); put("fullName", c.getString(2))
+                    put("principles", c.getString(3)); put("autonomyPolicy", c.getString(4))
+                    put("approvedBy", c.getString(5)); put("updatedAt", c.getLong(6))
+                })
+            }
+        }
+        root.put("identityVersions", idnArr)
 
+        // 2. memories
         val memArr = JSONArray()
         getMemories().forEach { m ->
             memArr.put(JSONObject().apply {
@@ -722,30 +816,346 @@ class JanusDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
         }
         root.put("memories", memArr)
 
+        // 3. capabilities (Cognitive Genome)
         val capArr = JSONArray()
         getCapabilities().forEach { c ->
             capArr.put(JSONObject().apply {
                 put("id", c.id); put("category", c.category.name); put("name", c.name)
-                put("status", c.status.name); put("sourceModel", c.sourceModel)
-                put("benchmark", c.benchmark); put("version", c.version)
-                put("integrationState", c.integrationState); put("license", c.license)
+                put("description", c.description); put("status", c.status.name)
+                put("sourceModel", c.sourceModel); put("benchmark", c.benchmark)
+                put("dataset", c.dataset); put("distillationStatus", c.distillationStatus)
+                put("license", c.license); put("version", c.version)
+                put("acquiredAt", c.acquiredAt); put("integrationState", c.integrationState)
+                put("updatedAt", c.updatedAt)
             })
         }
         root.put("cognitiveGenome", capArr)
 
+        // 4. models (NO credentials/API keys ever exported)
+        val modArr = JSONArray()
+        getModels().forEach { m ->
+            modArr.put(JSONObject().apply {
+                put("id", m.id); put("name", m.name); put("vendor", m.vendor)
+                put("type", m.type.name); put("isLocal", m.isLocal); put("endpoint", m.endpoint)
+                put("modelId", m.modelId); put("connectionStatus", m.connectionStatus)
+                put("license", m.license); put("knownCapabilities", m.knownCapabilities)
+                put("hardwareInfo", m.hardwareInfo); put("isDefault", m.isDefault)
+            })
+        }
+        root.put("models", modArr)
+
+        // 5. research_items
         val rshArr = JSONArray()
         getResearchItems().forEach { r ->
             rshArr.put(JSONObject().apply {
-                put("id", r.id); put("title", r.title); put("status", r.status)
-                put("hypothesis", r.hypothesis); put("objective", r.objective); put("result", r.result)
+                put("id", r.id); put("title", r.title); put("hypothesis", r.hypothesis)
+                put("objective", r.objective); put("status", r.status)
+                put("experimentNotes", r.experimentNotes); put("result", r.result)
+                put("origin", r.origin); put("createdAt", r.createdAt)
             })
         }
-        root.put("research", rshArr)
+        root.put("researchItems", rshArr)
+
+        // 6. governance_permissions
+        val permArr = JSONArray()
+        getPermissions().forEach { p ->
+            permArr.put(JSONObject().apply {
+                put("key", p.key); put("title", p.title); put("description", p.description)
+                put("enabled", p.enabled); put("immutable", p.immutable)
+            })
+        }
+        root.put("governancePermissions", permArr)
+
+        // 7. governance_approvals
+        val aprArr = JSONArray()
+        getApprovals().forEach { a ->
+            aprArr.put(JSONObject().apply {
+                put("id", a.id); put("module", a.module); put("title", a.title)
+                put("description", a.description); put("changeType", a.changeType)
+                put("status", a.status); put("createdAt", a.createdAt)
+                put("payloadJson", a.payloadJson); put("decidedAt", a.decidedAt)
+                put("decidedBy", a.decidedBy)
+            })
+        }
+        root.put("governanceApprovals", aprArr)
+
+        // 8. evolution_proposals
+        val evoArr = JSONArray()
+        getEvolutionProposals().forEach { e ->
+            evoArr.put(JSONObject().apply {
+                put("id", e.id); put("title", e.title); put("rationale", e.rationale)
+                put("scope", e.scope); put("status", e.status); put("createdAt", e.createdAt)
+                put("approvalId", e.approvalId ?: ""); put("decidedAt", e.decidedAt)
+                put("decidedBy", e.decidedBy)
+            })
+        }
+        root.put("evolutionProposals", evoArr)
+
+        // 9. network_nodes
+        val nodeArr = JSONArray()
+        getNodes().forEach { n ->
+            nodeArr.put(JSONObject().apply {
+                put("id", n.id); put("name", n.name); put("role", n.role)
+                put("endpoint", n.endpoint); put("status", n.status); put("lastSeenAt", n.lastSeenAt)
+            })
+        }
+        root.put("networkNodes", nodeArr)
+
+        // 10. events
+        val evArr = JSONArray()
+        getEvents(500).reversed().forEach { ev ->
+            evArr.put(JSONObject().apply {
+                put("module", ev.module); put("level", ev.level.name)
+                put("message", ev.message); put("durationMs", ev.durationMs)
+                put("createdAt", ev.createdAt)
+            })
+        }
+        root.put("events", evArr)
+
+        // 11. conversations
+        val chatArr = JSONArray()
+        getChatMessages(500).forEach { msg ->
+            chatArr.put(JSONObject().apply {
+                put("role", msg.role); put("content", msg.content)
+                put("providerInfo", msg.providerInfo); put("createdAt", msg.createdAt)
+            })
+        }
+        root.put("conversations", chatArr)
+
         return root.toString(2)
+    }
+
+    /**
+     * Atomic validated restore of all 11 tables.
+     * - Validates full JSON schema BEFORE opening any write transaction.
+     * - Never overwrites immutable J-GOV guardrails or locked IDENTITY memories.
+     * - On any error, SQLite rolls back the entire transaction cleanly.
+     */
+    fun importBackupJson(rawJson: String, explicitReplaceConfirmed: Boolean): RestoreReport {
+        if (!explicitReplaceConfirmed) {
+            return RestoreReport(false, "Ripristino annullato: conferma esplicita richiesta.")
+        }
+        val validation = BackupCodec.validate(rawJson)
+        if (validation is BackupCodec.ValidationResult.Invalid) {
+            return RestoreReport(false, "Backup non valido: ${validation.reason}")
+        }
+        val root = (validation as BackupCodec.ValidationResult.Valid).root
+        val db = writableDatabase
+        var total = 0
+        db.beginTransaction()
+        return try {
+            // Preserve immutable governance rules & locked identity memories safely.
+            db.delete("memories", "locked = 0", null)
+            db.delete("capabilities", null, null)
+            db.delete("models", null, null)
+            db.delete("research_items", null, null)
+            db.delete("governance_approvals", null, null)
+            db.delete("evolution_proposals", null, null)
+            db.delete("network_nodes", null, null)
+            db.delete("events", null, null)
+            db.delete("conversations", null, null)
+
+            root.getJSONArray("identityVersions").let { arr ->
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    db.insertWithOnConflict("identity_versions", null, ContentValues().apply {
+                        put("version", o.getInt("version"))
+                        put("name", BackupCodec.requireNonBlank(o, "name", "identityVersions"))
+                        put("full_name", o.optString("fullName", "Joint Adaptive Neural Unified System"))
+                        put("principles", o.optString("principles", ""))
+                        put("autonomy_policy", o.optString("autonomyPolicy", ""))
+                        put("approved_by", o.optString("approvedBy", "Ripristino"))
+                        put("updated_at", o.optLong("updatedAt", System.currentTimeMillis()))
+                    }, SQLiteDatabase.CONFLICT_IGNORE)
+                    total++
+                }
+            }
+
+            root.getJSONArray("memories").let { arr ->
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    val type = MemoryType.valueOf(BackupCodec.requireNonBlank(o, "type", "memories"))
+                    val isLocked = o.optBoolean("locked", false) || type == MemoryType.IDENTITY
+                    db.insertWithOnConflict("memories", null, ContentValues().apply {
+                        put("id", BackupCodec.requireNonBlank(o, "id", "memories"))
+                        put("type", type.name)
+                        put("content", o.optString("content", ""))
+                        put("provenance", o.optString("provenance", "RESTORE"))
+                        put("locked", if (isLocked) 1 else 0)
+                        put("created_at", o.optLong("createdAt", System.currentTimeMillis()))
+                    }, SQLiteDatabase.CONFLICT_IGNORE)
+                    total++
+                }
+            }
+
+            root.getJSONArray("cognitiveGenome").let { arr ->
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    db.insertWithOnConflict("capabilities", null, ContentValues().apply {
+                        put("id", BackupCodec.requireNonBlank(o, "id", "cognitiveGenome"))
+                        put("category", CapabilityCategory.valueOf(BackupCodec.requireNonBlank(o, "category", "cognitiveGenome")).name)
+                        put("name", BackupCodec.requireNonBlank(o, "name", "cognitiveGenome"))
+                        put("description", o.optString("description", ""))
+                        put("status", CapabilityStatus.valueOf(BackupCodec.requireNonBlank(o, "status", "cognitiveGenome")).name)
+                        put("source_model", o.optString("sourceModel", "Nessuno"))
+                        put("benchmark", o.optString("benchmark", "Non definito"))
+                        put("dataset", o.optString("dataset", "Non assegnato"))
+                        put("distillation_status", o.optString("distillationStatus", "NON AVVIATA"))
+                        put("license", o.optString("license", "Da verificare"))
+                        put("version", o.optString("version", "0.0.0"))
+                        put("acquired_at", o.optString("acquiredAt", "—"))
+                        put("integration_state", o.optString("integrationState", "Non integrata"))
+                        put("updated_at", o.optLong("updatedAt", System.currentTimeMillis()))
+                    }, SQLiteDatabase.CONFLICT_REPLACE)
+                    total++
+                }
+            }
+
+            root.getJSONArray("models").let { arr ->
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    db.insertWithOnConflict("models", null, ContentValues().apply {
+                        put("id", BackupCodec.requireNonBlank(o, "id", "models"))
+                        put("name", BackupCodec.requireNonBlank(o, "name", "models"))
+                        put("vendor", o.optString("vendor", "Esterno"))
+                        put("type", AdapterType.valueOf(BackupCodec.requireNonBlank(o, "type", "models")).name)
+                        put("is_local", if (o.optBoolean("isLocal", false)) 1 else 0)
+                        put("endpoint", o.optString("endpoint", ""))
+                        put("model_id", o.optString("modelId", ""))
+                        put("connection_status", o.optString("connectionStatus", "DA TESTARE"))
+                        put("license", o.optString("license", "Da verificare"))
+                        put("known_capabilities", o.optString("knownCapabilities", ""))
+                        put("hardware_info", o.optString("hardwareInfo", ""))
+                        put("is_default", if (o.optBoolean("isDefault", false)) 1 else 0)
+                    }, SQLiteDatabase.CONFLICT_REPLACE)
+                    total++
+                }
+            }
+
+            root.getJSONArray("researchItems").let { arr ->
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    db.insertWithOnConflict("research_items", null, ContentValues().apply {
+                        put("id", BackupCodec.requireNonBlank(o, "id", "researchItems"))
+                        put("title", BackupCodec.requireNonBlank(o, "title", "researchItems"))
+                        put("hypothesis", o.optString("hypothesis", ""))
+                        put("objective", o.optString("objective", ""))
+                        put("status", o.optString("status", "IN CORSO"))
+                        put("experiment_notes", o.optString("experimentNotes", ""))
+                        put("result", o.optString("result", ""))
+                        put("origin", o.optString("origin", "RESTORE"))
+                        put("created_at", o.optLong("createdAt", System.currentTimeMillis()))
+                    }, SQLiteDatabase.CONFLICT_REPLACE)
+                    total++
+                }
+            }
+
+            // Update ONLY non-immutable governance permissions.
+            root.getJSONArray("governancePermissions").let { arr ->
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    val key = BackupCodec.requireNonBlank(o, "key", "governancePermissions")
+                    db.update(
+                        "governance_permissions",
+                        ContentValues().apply { put("enabled", if (o.optBoolean("enabled", true)) 1 else 0) },
+                        "perm_key = ? AND immutable = 0",
+                        arrayOf(key)
+                    )
+                    total++
+                }
+            }
+
+            root.getJSONArray("governanceApprovals").let { arr ->
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    db.insertWithOnConflict("governance_approvals", null, ContentValues().apply {
+                        put("id", BackupCodec.requireNonBlank(o, "id", "governanceApprovals"))
+                        put("module", o.optString("module", "J-GOV"))
+                        put("title", o.optString("title", ""))
+                        put("description", o.optString("description", ""))
+                        put("change_type", o.optString("changeType", "STRUCTURAL_CHANGE"))
+                        put("status", o.optString("status", "PENDING"))
+                        put("created_at", o.optLong("createdAt", System.currentTimeMillis()))
+                        put("payload_json", o.optString("payloadJson", ""))
+                        put("decided_at", o.optLong("decidedAt", 0L))
+                        put("decided_by", o.optString("decidedBy", ""))
+                    }, SQLiteDatabase.CONFLICT_REPLACE)
+                    total++
+                }
+            }
+
+            root.getJSONArray("evolutionProposals").let { arr ->
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    val aprId = o.optString("approvalId", "")
+                    db.insertWithOnConflict("evolution_proposals", null, ContentValues().apply {
+                        put("id", BackupCodec.requireNonBlank(o, "id", "evolutionProposals"))
+                        put("title", o.optString("title", ""))
+                        put("rationale", o.optString("rationale", ""))
+                        put("scope", o.optString("scope", "OPERATIONAL"))
+                        put("status", o.optString("status", "PROPOSED"))
+                        put("created_at", o.optLong("createdAt", System.currentTimeMillis()))
+                        if (aprId.isNotEmpty()) put("approval_id", aprId) else putNull("approval_id")
+                        put("decided_at", o.optLong("decidedAt", 0L))
+                        put("decided_by", o.optString("decidedBy", ""))
+                    }, SQLiteDatabase.CONFLICT_REPLACE)
+                    total++
+                }
+            }
+
+            root.getJSONArray("networkNodes").let { arr ->
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    db.insertWithOnConflict("network_nodes", null, ContentValues().apply {
+                        put("id", BackupCodec.requireNonBlank(o, "id", "networkNodes"))
+                        put("name", o.optString("name", ""))
+                        put("role", o.optString("role", "NODE"))
+                        put("endpoint", o.optString("endpoint", ""))
+                        put("status", o.optString("status", "OFFLINE"))
+                        put("last_seen_at", o.optLong("lastSeenAt", System.currentTimeMillis()))
+                    }, SQLiteDatabase.CONFLICT_REPLACE)
+                    total++
+                }
+            }
+
+            root.getJSONArray("events").let { arr ->
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    db.insert("events", null, ContentValues().apply {
+                        put("module", o.optString("module", "J-OBS"))
+                        put("level", EventLevel.valueOf(o.optString("level", "INFO")).name)
+                        put("message", o.optString("message", ""))
+                        put("duration_ms", o.optLong("durationMs", 0L))
+                        put("created_at", o.optLong("createdAt", System.currentTimeMillis()))
+                    })
+                    total++
+                }
+            }
+
+            root.getJSONArray("conversations").let { arr ->
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    db.insert("conversations", null, ContentValues().apply {
+                        put("role", o.optString("role", "USER"))
+                        put("content", o.optString("content", ""))
+                        put("provider_info", o.optString("providerInfo", "RESTORE"))
+                        put("created_at", o.optLong("createdAt", System.currentTimeMillis()))
+                    })
+                    total++
+                }
+            }
+
+            db.setTransactionSuccessful()
+            RestoreReport(true, "Ripristino completato: $total record su 11 tabelle (regole immutabili J-GOV preservate).", total)
+        } catch (e: Exception) {
+            RestoreReport(false, "Ripristino annullato (nessun dato modificato): ${e.message}")
+        } finally {
+            db.endTransaction()
+        }
     }
 
     companion object {
         const val DB_NAME = "janus_core.db"
-        const val DB_VERSION = 1
+        const val DB_VERSION = 2
     }
 }

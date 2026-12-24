@@ -122,7 +122,10 @@ data class ApprovalRequest(
     val description: String,
     val changeType: String,
     val status: String, // PENDING, APPROVED, REJECTED
-    val createdAt: Long
+    val createdAt: Long,
+    val payloadJson: String = "",
+    val decidedAt: Long = 0L,
+    val decidedBy: String = ""
 )
 
 data class EvolutionProposal(
@@ -130,8 +133,11 @@ data class EvolutionProposal(
     val title: String,
     val rationale: String,
     val scope: String, // OPERATIONAL, STRUCTURAL
-    val status: String, // PROPOSED, AWAITING_APPROVAL, APPLIED, REJECTED, ROLLED_BACK
-    val createdAt: Long
+    val status: String, // PROPOSED, AWAITING_APPROVAL, APPROVED, APPLIED, REJECTED, ROLLED_BACK
+    val createdAt: Long,
+    val approvalId: String? = null,
+    val decidedAt: Long = 0L,
+    val decidedBy: String = ""
 )
 
 data class NetworkNode(
