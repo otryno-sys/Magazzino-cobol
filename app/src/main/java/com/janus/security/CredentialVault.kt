@@ -81,11 +81,12 @@ class CredentialVault(context: Context) {
 
         fun redactSecrets(input: String): String {
             var out = input
-            out = out.replace(Regex("Bearer\\s+[A-Za-z0-9._\\-]{8,}"), "Bearer [REDACTED]")
-            out = out.replace(Regex("sk-[A-Za-z0-9_\\-]{8,}"), "sk-[REDACTED]")
-            out = out.replace(Regex("AIza[A-Za-z0-9_\\-]{10,}"), "AIza[REDACTED]")
+            out = out.replace(Regex("(?i)Bearer\\s+[A-Za-z0-9._\\-]{6,}"), "Bearer [REDACTED]")
+            out = out.replace(Regex("sk-[A-Za-z0-9_\\-]{6,}"), "sk-[REDACTED]")
+            out = out.replace(Regex("AIza[A-Za-z0-9_\\-]{8,}"), "AIza[REDACTED]")
+            out = out.replace(Regex("ghp_[A-Za-z0-9]{8,}"), "ghp_[REDACTED]")
             out = out.replace(
-                Regex("(?i)(api[_-]?key|token|secret)\\s*[:=]\\s*['\"]?[^\\s'\",;]{6,}['\"]?"),
+                Regex("(?i)(x-api-key|api[_-]?key|token|secret|password)\\s*[:=]\\s*['\"]?[^\\s'\",;]{4,}['\"]?"),
                 "$1=[REDACTED]"
             )
             return out

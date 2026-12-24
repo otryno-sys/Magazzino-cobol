@@ -35,6 +35,33 @@ data class ConnectionCheck(
     val statusText: String
 )
 
+/**
+ * Transport security policy enforced in code in addition to network_security_config.xml:
+ * remote endpoints MUST use HTTPS; cleartext HTTP is allowed strictly for local loopback hosts.
+ */
+object EndpointPolicy {
+    private val LOCAL_HTTP_HOSTS = setOf("localhost", "127.0.0.1", "10.0.2.2", "::1")
+
+    fun validate(rawUrl: String): String? {
+        val clean = rawUrl.trim()
+        if (clean.isEmpty()) return "Endpoint URL vuoto."
+        val url = try {
+            URL(clean)
+        } catch (_: Exception) {
+            return "Endpoint URL non valido."
+        }
+        val protocol = url.protocol.lowercase()
+        val host = url.host.lowercase()
+        if (host.isEmpty()) return "Host mancante nell'endpoint URL."
+        return when (protocol) {
+            "https" -> null
+            "http" -> if (host in LOCAL_HTTP_HOSTS) null
+            else "HTTP non cifrato consentito solo per host locali (localhost, 127.0.0.1, 10.0.2.2). Usa HTTPS per endpoint remoti."
+            else -> "Protocollo '$protocol' non supportato (usa HTTPS, o HTTP solo in locale)."
+        }
+    }
+}
+
 class LocalDiagnosticAdapter : ModelAdapter {
     override fun generate(model: ModelEntry, systemPrompt: String, userPrompt: String, apiKey: String): ModelResponse {
         return ModelResponse(
@@ -58,9 +85,13 @@ class LocalDiagnosticAdapter : ModelAdapter {
 class OpenAiCompatibleAdapter : ModelAdapter {
     override fun generate(model: ModelEntry, systemPrompt: String, userPrompt: String, apiKey: String): ModelResponse {
         val start = System.currentTimeMillis()
+        EndpointPolicy.validate(model.endpoint)?.let { policyErr ->
+            return ModelResponse(false, "Endpoint rifiutato: $policyErr", "J-MOD:POLICY_BLOCKED", 0L)
+        }
+        var conn: HttpURLConnection? = null
         return try {
             val url = URL(normalizeChatUrl(model.endpoint))
-            val conn = (url.openConnection() as HttpURLConnection).apply {
+            conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 connectTimeout = 10000
                 readTimeout = 25000
@@ -82,10 +113,15 @@ class OpenAiCompatibleAdapter : ModelAdapter {
             conn.outputStream.use { it.write(body.toString().toByteArray(StandardCharsets.UTF_8)) }
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val textResp = stream?.let { BufferedReader(InputStreamReader(it, StandardCharsets.UTF_8)).readText() } ?: ""
+            val textResp = stream?.use { BufferedReader(InputStreamReader(it, StandardCharsets.UTF_8)).readText() } ?: ""
             val elapsed = System.currentTimeMillis() - start
             if (code !in 200..299) {
-                return ModelResponse(false, "Errore provider HTTP $code: ${CredentialVault.redactSecrets(textResp.take(280))}", "J-MOD:OPENAI_COMPAT_ERR", elapsed)
+                return ModelResponse(
+                    false,
+                    "Errore provider HTTP $code: ${CredentialVault.redactSecrets(textResp.take(280))}",
+                    "J-MOD:OPENAI_COMPAT_ERR",
+                    elapsed
+                )
             }
             val content = JSONObject(textResp)
                 .getJSONArray("choices")
@@ -101,10 +137,15 @@ class OpenAiCompatibleAdapter : ModelAdapter {
                 "J-MOD:OPENAI_COMPAT_ERR",
                 System.currentTimeMillis() - start
             )
+        } finally {
+            conn?.disconnect()
         }
     }
 
     override fun testConnection(model: ModelEntry, apiKey: String): ConnectionCheck {
+        EndpointPolicy.validate(model.endpoint)?.let {
+            return ConnectionCheck(false, "BLOCCATO: $it")
+        }
         val resp = generate(model, "Rispondi solo OK.", "ping", apiKey)
         return if (resp.ok) ConnectionCheck(true, "CONNESSO (${resp.latencyMs} ms)")
         else ConnectionCheck(false, "ERRORE CONNESSIONE")
@@ -123,15 +164,22 @@ class OpenAiCompatibleAdapter : ModelAdapter {
 class OllamaAdapter : ModelAdapter {
     override fun generate(model: ModelEntry, systemPrompt: String, userPrompt: String, apiKey: String): ModelResponse {
         val start = System.currentTimeMillis()
+        EndpointPolicy.validate(model.endpoint)?.let { policyErr ->
+            return ModelResponse(false, "Endpoint rifiutato: $policyErr", "J-MOD:POLICY_BLOCKED", 0L)
+        }
+        var conn: HttpURLConnection? = null
         return try {
             val base = model.endpoint.trim().trimEnd('/')
             val url = URL("$base/api/chat")
-            val conn = (url.openConnection() as HttpURLConnection).apply {
+            conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 connectTimeout = 8000
                 readTimeout = 30000
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json")
+                if (apiKey.isNotBlank()) {
+                    setRequestProperty("Authorization", "Bearer $apiKey")
+                }
             }
             val messages = JSONArray().apply {
                 put(JSONObject().put("role", "system").put("content", systemPrompt))
@@ -145,30 +193,67 @@ class OllamaAdapter : ModelAdapter {
             conn.outputStream.use { it.write(body.toString().toByteArray(StandardCharsets.UTF_8)) }
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val textResp = stream?.let { BufferedReader(InputStreamReader(it, StandardCharsets.UTF_8)).readText() } ?: ""
+            val textResp = stream?.use { BufferedReader(InputStreamReader(it, StandardCharsets.UTF_8)).readText() } ?: ""
             val elapsed = System.currentTimeMillis() - start
             if (code !in 200..299) {
-                return ModelResponse(false, "Ollama HTTP $code: ${textResp.take(220)}", "J-MOD:OLLAMA_ERR", elapsed)
+                return ModelResponse(
+                    false,
+                    "Ollama HTTP $code: ${CredentialVault.redactSecrets(textResp.take(240))}",
+                    "J-MOD:OLLAMA_ERR",
+                    elapsed
+                )
             }
             val content = JSONObject(textResp).getJSONObject("message").getString("content").trim()
             ModelResponse(true, content, "J-MOD:OLLAMA (${model.modelId})", elapsed)
         } catch (e: Exception) {
-            ModelResponse(false, "Ollama non raggiungibile su ${model.endpoint}: ${e.message}", "J-MOD:OLLAMA_ERR", System.currentTimeMillis() - start)
+            ModelResponse(
+                false,
+                "Ollama non raggiungibile su ${model.endpoint}: ${CredentialVault.redactSecrets(e.message ?: "errore sconosciuto")}",
+                "J-MOD:OLLAMA_ERR",
+                System.currentTimeMillis() - start
+            )
+        } finally {
+            conn?.disconnect()
         }
     }
 
     override fun testConnection(model: ModelEntry, apiKey: String): ConnectionCheck {
+        EndpointPolicy.validate(model.endpoint)?.let {
+            return ConnectionCheck(false, "BLOCCATO: $it")
+        }
+        var conn: HttpURLConnection? = null
         return try {
             val url = URL("${model.endpoint.trim().trimEnd('/')}/api/tags")
-            val conn = (url.openConnection() as HttpURLConnection).apply {
+            conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = 5000
                 readTimeout = 5000
             }
-            if (conn.responseCode in 200..299) ConnectionCheck(true, "CONNESSO (OLLAMA ONLINE)")
-            else ConnectionCheck(false, "HTTP ${conn.responseCode}")
-        } catch (_: Exception) {
-            ConnectionCheck(false, "NON RAGGIUNGIBILE")
+            val code = conn.responseCode
+            if (code in 200..299) {
+                val body = conn.inputStream?.use { BufferedReader(InputStreamReader(it, StandardCharsets.UTF_8)).readText() } ?: ""
+                val modelsArr = runCatching { JSONObject(body).optJSONArray("models") }.getOrNull()
+                if (modelsArr != null && model.modelId.isNotBlank()) {
+                    var found = false
+                    for (i in 0 until modelsArr.length()) {
+                        val name = modelsArr.getJSONObject(i).optString("name", "")
+                        if (name == model.modelId || name.startsWith("${model.modelId}:")) {
+                            found = true
+                            break
+                        }
+                    }
+                    if (!found) {
+                        return ConnectionCheck(true, "ONLINE (MODELLO '${model.modelId}' NON TROVATO)")
+                    }
+                }
+                ConnectionCheck(true, "CONNESSO (OLLAMA ONLINE)")
+            } else {
+                ConnectionCheck(false, "HTTP $code")
+            }
+        } catch (e: Exception) {
+            ConnectionCheck(false, "NON RAGGIUNGIBILE: ${CredentialVault.redactSecrets(e.message ?: "")}".trim())
+        } finally {
+            conn?.disconnect()
         }
     }
 }
@@ -193,12 +278,20 @@ class ModelGateway(
     fun defaultModel(): ModelEntry = db.getModels().firstOrNull { it.isDefault }
         ?: db.getModels().first()
 
-    fun saveModel(entry: ModelEntry, apiKey: String?) {
+    /**
+     * Validates endpoint policy and saves model configuration; returns null on success or error message.
+     */
+    fun saveModel(entry: ModelEntry, apiKey: String?): String? {
+        if (entry.type != AdapterType.LOCAL_STUB) {
+            EndpointPolicy.validate(entry.endpoint)?.let { return it }
+            if (entry.modelId.isBlank()) return "Model ID obbligatorio."
+        }
         db.upsertModel(entry)
         if (apiKey != null && apiKey.isNotBlank()) {
             vault.saveSecret(secretKeyFor(entry.id), apiKey)
         }
         obs.audit("J-MOD", "Modello registrato [${entry.id}] ${entry.name} (${entry.type.label})")
+        return null
     }
 
     fun deleteModel(id: String): Boolean {

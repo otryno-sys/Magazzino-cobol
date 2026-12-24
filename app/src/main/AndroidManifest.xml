@@ -11,8 +11,8 @@
         android:label="JANUS"
         android:roundIcon="@drawable/ic_janus_logo"
         android:supportsRtl="true"
-        android:theme="@style/JanusTheme"
-        android:usesCleartextTraffic="true">
+        android:networkSecurityConfig="@xml/network_security_config"
+        android:theme="@style/JanusTheme">
 
         <activity
             android:name=".ui.MainActivity"
