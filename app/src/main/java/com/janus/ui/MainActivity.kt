@@ -17,6 +17,7 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.CheckBox
@@ -40,7 +41,7 @@ import java.util.UUID
 import java.util.concurrent.Executors
 
 /**
- * JANUS 0.1.0 Control Center — 8 required screens:
+ * JANUS 0.1.1 Control Center — 8 required screens:
  * 0 Dashboard | 1 Interazione | 2 Genome | 3 Modelli | 4 Memoria | 5 Ricerca | 6 Laboratorio | 7 Governance
  */
 class MainActivity : Activity() {
@@ -74,9 +75,39 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         core = (application as JanusApp).core
 
+        if (savedInstanceState != null) {
+            currentScreen = savedInstanceState.getInt("currentScreen", 0)
+            memoryQuery = savedInstanceState.getString("memoryQuery", "")
+            savedInstanceState.getString("genomeFilter")?.let { name ->
+                genomeFilter = runCatching { CapabilityCategory.valueOf(name) }.getOrNull()
+            }
+            savedInstanceState.getString("memoryFilter")?.let { name ->
+                memoryFilter = runCatching { MemoryType.valueOf(name) }.getOrNull()
+            }
+        }
+
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(UiKit.BG)
+        }
+
+        // Apply WindowInsets so Android 15 (API 35) edge-to-edge never overlaps system bars or keyboard.
+        root.setOnApplyWindowInsetsListener { v, insets ->
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val bars = insets.getInsets(
+                    WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.ime()
+                )
+                v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            } else {
+                @Suppress("DEPRECATION")
+                v.setPadding(
+                    insets.systemWindowInsetLeft,
+                    insets.systemWindowInsetTop,
+                    insets.systemWindowInsetRight,
+                    insets.systemWindowInsetBottom
+                )
+            }
+            insets
         }
 
         // Precision header with original geometric logo
@@ -95,7 +126,7 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(UiKit.dp(this@MainActivity, 10), 0, 0, 0)
         }
-        titleCol.addView(UiKit.label(this, "JANUS  0.1.0", 16f, UiKit.TEXT, true).apply { letterSpacing = 0.08f })
+        titleCol.addView(UiKit.label(this, "JANUS  0.1.1", 16f, UiKit.TEXT, true).apply { letterSpacing = 0.08f })
         statusLine = UiKit.label(this, "Joint Adaptive Neural Unified System", 11f, UiKit.TEAL)
         titleCol.addView(statusLine)
         header.addView(titleCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
@@ -135,7 +166,16 @@ class MainActivity : Activity() {
         root.addView(bodyFrame, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
         setContentView(root)
-        openScreen(0)
+        root.requestApplyInsets()
+        openScreen(currentScreen)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putInt("currentScreen", currentScreen)
+        outState.putString("memoryQuery", memoryQuery)
+        genomeFilter?.let { outState.putString("genomeFilter", it.name) }
+        memoryFilter?.let { outState.putString("memoryFilter", it.name) }
     }
 
     override fun onDestroy() {
@@ -259,6 +299,20 @@ class MainActivity : Activity() {
             setPadding(UiKit.dp(this@MainActivity, 12), UiKit.dp(this@MainActivity, 8), UiKit.dp(this@MainActivity, 12), UiKit.dp(this@MainActivity, 8))
         }
         banner.addView(UiKit.label(this, "Motore J-MOD: ${activeModel.name} (${activeModel.connectionStatus})", 11.5f, if (activeModel.type == AdapterType.LOCAL_STUB) UiKit.WARN else UiKit.TEAL), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        banner.addView(UiKit.button(this, "Svuota", UiKit.SURFACE, UiKit.DANGER).apply {
+            setOnClickListener {
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle("Svuota conversazione")
+                    .setMessage("Eliminare tutti i messaggi della conversazione corrente?")
+                    .setPositiveButton("Svuota") { _, _ ->
+                        core.clearChat()
+                        reloadChat()
+                        Toast.makeText(this@MainActivity, "Conversazione svuotata.", Toast.LENGTH_SHORT).show()
+                    }
+                    .setNegativeButton("Annulla", null)
+                    .show()
+            }
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { rightMargin = UiKit.dp(this@MainActivity, 6) })
         banner.addView(UiKit.button(this, "Configura", UiKit.SURFACE, UiKit.CYAN).apply {
             setOnClickListener { openScreen(3) }
         })
@@ -410,12 +464,15 @@ class MainActivity : Activity() {
         val descEt = UiKit.input(this, "Descrizione", existing?.description ?: "")
         val srcEt = UiKit.input(this, "Modello sorgente", existing?.sourceModel ?: "Nessuno")
         val benchEt = UiKit.input(this, "Benchmark / metrica", existing?.benchmark ?: "Non definito")
-        val verEt = UiKit.input(this, "Versione (es. 0.1.0)", existing?.version ?: "0.1.0")
+        val datasetEt = UiKit.input(this, "Dataset", existing?.dataset ?: "Non assegnato")
+        val distillEt = UiKit.input(this, "Stato distillazione", existing?.distillationStatus ?: "NON AVVIATA")
+        val verEt = UiKit.input(this, "Versione (es. 0.1.1)", existing?.version ?: "0.1.1")
         val licEt = UiKit.input(this, "Licenza", existing?.license ?: "Da verificare")
 
         box.addView(UiKit.label(this, "Categoria:", 11f, UiKit.MUTED)); box.addView(catSpinner)
         box.addView(UiKit.label(this, "Stato:", 11f, UiKit.MUTED)); box.addView(statusSpinner)
-        box.addView(nameEt); box.addView(descEt); box.addView(srcEt); box.addView(benchEt); box.addView(verEt); box.addView(licEt)
+        box.addView(nameEt); box.addView(descEt); box.addView(srcEt); box.addView(benchEt)
+        box.addView(datasetEt); box.addView(distillEt); box.addView(verEt); box.addView(licEt)
 
         AlertDialog.Builder(this)
             .setTitle(if (existing == null) "Nuova Capacità" else "Aggiorna ${existing.id}")
@@ -431,10 +488,12 @@ class MainActivity : Activity() {
                     status = st,
                     sourceModel = srcEt.text.toString().ifBlank { "Nessuno" },
                     benchmark = benchEt.text.toString().ifBlank { "Non definito" },
-                    dataset = existing?.dataset ?: "Non assegnato",
-                    distillationStatus = if (st == CapabilityStatus.INTEGRATED) "VERIFICATA" else (existing?.distillationStatus ?: "NON AVVIATA"),
+                    dataset = datasetEt.text.toString().ifBlank { "Non assegnato" },
+                    distillationStatus = distillEt.text.toString().ifBlank {
+                        if (st == CapabilityStatus.INTEGRATED) "VERIFICATA" else "NON AVVIATA"
+                    },
                     license = licEt.text.toString().ifBlank { "Da verificare" },
-                    version = verEt.text.toString().ifBlank { "0.1.0" },
+                    version = verEt.text.toString().ifBlank { "0.1.1" },
                     acquiredAt = if (st == CapabilityStatus.INTEGRATED) SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date()) else (existing?.acquiredAt ?: "—"),
                     integrationState = if (st == CapabilityStatus.INTEGRATED) "Integrata" else "Non integrata",
                     updatedAt = System.currentTimeMillis()
@@ -494,8 +553,15 @@ class MainActivity : Activity() {
             if (m.id != "mod_local_stub") {
                 row.addView(UiKit.button(this, "Rimuovi", UiKit.SURFACE_ALT, UiKit.DANGER).apply {
                     setOnClickListener {
-                        core.gateway.deleteModel(m.id)
-                        openScreen(3)
+                        AlertDialog.Builder(this@MainActivity)
+                            .setTitle("Conferma rimozione modello")
+                            .setMessage("Rimuovere '${m.name}' e le credenziali associate dal Vault?")
+                            .setPositiveButton("Rimuovi") { _, _ ->
+                                core.gateway.deleteModel(m.id)
+                                openScreen(3)
+                            }
+                            .setNegativeButton("Annulla", null)
+                            .show()
                     }
                 }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
             }
@@ -515,7 +581,7 @@ class MainActivity : Activity() {
         }
         val nameEt = UiKit.input(this, "Nome visualizzato (es. OpenRouter Gemini)")
         val vendorEt = UiKit.input(this, "Produttore (es. OpenRouter / Ollama)")
-        val endpointEt = UiKit.input(this, "Endpoint URL", "https://openrouter.ai/api/v1")
+        val endpointEt = UiKit.input(this, "Endpoint URL (HTTPS, o HTTP solo localhost)", "https://openrouter.ai/api/v1")
         val modelIdEt = UiKit.input(this, "Model ID", "google/gemini-2.0-flash-001")
         val keyEt = UiKit.input(this, "API Key (cifrata nel Vault, opzionale per Ollama)").apply {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
@@ -546,7 +612,10 @@ class MainActivity : Activity() {
                     hardwareInfo = if (localCb.isChecked || isOllama) "Host locale / LAN" else "Cloud API remota",
                     isDefault = false
                 )
-                core.gateway.saveModel(entry, keyEt.text.toString())
+                val err = core.gateway.saveModel(entry, keyEt.text.toString())
+                if (err != null) {
+                    Toast.makeText(this@MainActivity, "Errore: $err", Toast.LENGTH_LONG).show()
+                }
                 openScreen(3)
             }
             .setNegativeButton("Annulla", null)
@@ -578,8 +647,11 @@ class MainActivity : Activity() {
             setOnClickListener {
                 val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 cm.setPrimaryClip(ClipData.newPlainText("JANUS_BACKUP", core.memory.exportBackupJson()))
-                Toast.makeText(this@MainActivity, "Backup JSON copiato negli appunti (senza credenziali).", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this@MainActivity, "Backup completo (11 tabelle) copiato negli appunti.", Toast.LENGTH_SHORT).show()
             }
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = UiKit.dp(this@MainActivity, 6) })
+        actRow.addView(UiKit.button(this, "Ripristina JSON", UiKit.SURFACE_ALT, UiKit.WARN).apply {
+            setOnClickListener { showRestoreBackupDialog() }
         }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         col.addView(actRow)
 
@@ -642,6 +714,35 @@ class MainActivity : Activity() {
             .show()
     }
 
+    private fun showRestoreBackupDialog() {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(UiKit.dp(this@MainActivity, 16), UiKit.dp(this@MainActivity, 10), UiKit.dp(this@MainActivity, 16), UiKit.dp(this@MainActivity, 4))
+        }
+        val info = UiKit.label(this, "Incolla il backup JSON (11 tabelle). Le regole immutabili J-GOV e le memorie Identità bloccate non verranno mai rimosse. Se il JSON è invalido, nessun dato viene modificato.", 11.5f, UiKit.WARN)
+        val jsonEt = UiKit.input(this, "Incolla qui il JSON di backup...").apply {
+            minLines = 5
+            maxLines = 10
+        }
+        val confirmCb = CheckBox(this).apply {
+            text = "Confermo esplicitamente il ripristino dei dati operativi"
+            setTextColor(UiKit.TEXT)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+        }
+        box.addView(info); box.addView(jsonEt); box.addView(confirmCb)
+
+        AlertDialog.Builder(this)
+            .setTitle("Ripristina Backup JSON")
+            .setView(ScrollView(this).apply { addView(box) })
+            .setPositiveButton("Ripristina") { _, _ ->
+                val report = core.memory.importBackupJson(jsonEt.text.toString(), confirmCb.isChecked)
+                Toast.makeText(this@MainActivity, report.message, Toast.LENGTH_LONG).show()
+                if (report.ok) openScreen(4)
+            }
+            .setNegativeButton("Annulla", null)
+            .show()
+    }
+
     // ==================== F. RICERCA ====================
     private fun buildResearch(): View {
         val (sv, col) = scrollableContainer()
@@ -662,9 +763,39 @@ class MainActivity : Activity() {
             top.addView(UiKit.badge(this, r.status, if (r.status == "COMPLETATA") UiKit.OK else UiKit.CYAN))
             card.addView(top)
             card.addView(UiKit.label(this, "Ipotesi: ${r.hypothesis}\nObiettivo: ${r.objective}\nEsperimento: ${r.experimentNotes}\nRisultato: ${r.result}\nOrigine: ${r.origin}", 11.5f, UiKit.MUTED))
+            card.addView(UiKit.button(this, "Aggiorna Esito", UiKit.SURFACE_ALT, UiKit.CYAN).apply {
+                setOnClickListener { showUpdateResearchDialog(r) }
+            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = UiKit.dp(this@MainActivity, 8) })
             col.addView(card)
         }
         return sv
+    }
+
+    private fun showUpdateResearchDialog(entry: ResearchEntry) {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(UiKit.dp(this@MainActivity, 16), UiKit.dp(this@MainActivity, 10), UiKit.dp(this@MainActivity, 16), UiKit.dp(this@MainActivity, 4))
+        }
+        val statuses = listOf("PROPOSTA", "IN CORSO", "COMPLETATA", "SOSPESA")
+        val sp = Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, statuses)
+            val idx = statuses.indexOf(entry.status)
+            if (idx >= 0) setSelection(idx)
+        }
+        val notesEt = UiKit.input(this, "Note esperimento", entry.experimentNotes)
+        val resEt = UiKit.input(this, "Risultato osservato", entry.result)
+        box.addView(UiKit.label(this, "Stato:", 11f, UiKit.MUTED)); box.addView(sp)
+        box.addView(notesEt); box.addView(resEt)
+
+        AlertDialog.Builder(this)
+            .setTitle("Aggiorna Ricerca")
+            .setView(box)
+            .setPositiveButton("Salva") { _, _ ->
+                core.research.updateResult(entry, statuses[sp.selectedItemPosition], notesEt.text.toString(), resEt.text.toString())
+                openScreen(5)
+            }
+            .setNegativeButton("Annulla", null)
+            .show()
     }
 
     private fun showAddResearchDialog() {
@@ -736,7 +867,8 @@ class MainActivity : Activity() {
         } else {
             evos.forEach { e ->
                 col.addView(UiKit.card(this).apply {
-                    addView(UiKit.label(this@MainActivity, "${e.title} [${e.scope} • ${e.status}]", 13f, UiKit.TEXT, true))
+                    val decidedInfo = if (e.decidedBy.isNotBlank()) " • decisa da ${e.decidedBy}" else ""
+                    addView(UiKit.label(this@MainActivity, "${e.title} [${e.scope} • ${e.status}$decidedInfo]", 13f, UiKit.TEXT, true))
                     addView(UiKit.label(this@MainActivity, e.rationale, 11.5f, UiKit.MUTED))
                 })
             }
@@ -759,7 +891,10 @@ class MainActivity : Activity() {
             .setView(box)
             .setPositiveButton("Invia") { _, _ ->
                 if (titleEt.text.isNotBlank()) {
-                    core.evolution.propose(titleEt.text.toString(), ratEt.text.toString(), structCb.isChecked)
+                    val res = core.evolution.propose(titleEt.text.toString(), ratEt.text.toString(), structCb.isChecked)
+                    if (res == null) {
+                        Toast.makeText(this@MainActivity, "Proposta operativa bloccata da J-GOV.", Toast.LENGTH_LONG).show()
+                    }
                     openScreen(if (structCb.isChecked) 7 else 6)
                 }
             }
@@ -778,6 +913,9 @@ class MainActivity : Activity() {
         col.addView(UiKit.card(this, UiKit.TEAL).apply {
             addView(UiKit.label(this@MainActivity, "Versione v${idn.version} — Approvata da: ${idn.approvedBy}", 12f, UiKit.TEAL, true))
             addView(UiKit.label(this@MainActivity, idn.principles, 11.5f, UiKit.TEXT))
+            addView(UiKit.button(this@MainActivity, "Richiedi Modifica Identità", UiKit.SURFACE_ALT, UiKit.WARN).apply {
+                setOnClickListener { showIdentityRequestDialog(idn) }
+            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = UiKit.dp(this@MainActivity, 8) })
         })
 
         col.addView(UiKit.sectionTitle(this, "Coda Approvazioni Umane"))
@@ -787,17 +925,30 @@ class MainActivity : Activity() {
         } else {
             approvals.forEach { a ->
                 val card = UiKit.card(this, if (a.status == "PENDING") UiKit.WARN else UiKit.BORDER)
-                card.addView(UiKit.label(this, "[${a.module} • ${a.status}] ${a.title}", 13f, UiKit.TEXT, true))
+                val decMeta = if (a.decidedBy.isNotBlank()) " • ${a.decidedBy}" else ""
+                card.addView(UiKit.label(this, "[${a.module} • ${a.status}$decMeta] ${a.title}", 13f, UiKit.TEXT, true))
                 card.addView(UiKit.label(this, a.description, 11.5f, UiKit.MUTED))
                 if (a.status == "PENDING") {
                     val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, UiKit.dp(this@MainActivity, 6), 0, 0) }
                     row.addView(UiKit.button(this, "Approva", UiKit.OK, UiKit.BG).apply {
-                        setOnClickListener { core.governance.decideByHuman(a.id, true); openScreen(7) }
+                        setOnClickListener { core.governance.decideByHuman(a.id, true, "Utente"); openScreen(7) }
                     }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = UiKit.dp(this@MainActivity, 6) })
                     row.addView(UiKit.button(this, "Rifiuta", UiKit.DANGER, UiKit.BG).apply {
-                        setOnClickListener { core.governance.decideByHuman(a.id, false); openScreen(7) }
+                        setOnClickListener { core.governance.decideByHuman(a.id, false, "Utente"); openScreen(7) }
                     }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
                     card.addView(row)
+                } else if (a.status == "APPROVED" && a.changeType == "STRUCTURAL_IDENTITY") {
+                    card.addView(UiKit.button(this, "Applica Nuova Versione Identità", UiKit.TEAL, UiKit.BG).apply {
+                        setOnClickListener {
+                            val newVer = core.identity.applyApprovedIdentityUpdate(a.id, a.decidedBy.ifBlank { "Utente" })
+                            if (newVer > 0) {
+                                Toast.makeText(this@MainActivity, "Identità aggiornata alla versione v$newVer.", Toast.LENGTH_LONG).show()
+                            } else {
+                                Toast.makeText(this@MainActivity, "Impossibile applicare: payload o approvazione non validi.", Toast.LENGTH_LONG).show()
+                            }
+                            openScreen(7)
+                        }
+                    }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = UiKit.dp(this@MainActivity, 6) })
                 }
                 col.addView(card)
             }
@@ -831,6 +982,30 @@ class MainActivity : Activity() {
             col.addView(UiKit.label(this, "${df.format(Date(ev.createdAt))} [${ev.module}:${ev.level}] ${ev.message}", 11f, c))
         }
         return sv
+    }
+
+    private fun showIdentityRequestDialog(current: IdentityRecord) {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(UiKit.dp(this@MainActivity, 16), UiKit.dp(this@MainActivity, 10), UiKit.dp(this@MainActivity, 16), UiKit.dp(this@MainActivity, 4))
+        }
+        val info = UiKit.label(this, "La modifica non verrà applicata subito: creerà una richiesta in J-GOV che richiede approvazione umana esplicita.", 11.5f, UiKit.WARN)
+        val prinEt = UiKit.input(this, "Nuovi principi fondamentali", current.principles).apply { minLines = 4 }
+        val polEt = UiKit.input(this, "Policy autonomia", current.autonomyPolicy)
+        box.addView(info); box.addView(prinEt); box.addView(polEt)
+
+        AlertDialog.Builder(this)
+            .setTitle("Richiesta Modifica Identità")
+            .setView(ScrollView(this).apply { addView(box) })
+            .setPositiveButton("Invia a J-GOV") { _, _ ->
+                if (prinEt.text.isNotBlank()) {
+                    core.identity.requestIdentityChange(prinEt.text.toString(), polEt.text.toString())
+                    Toast.makeText(this@MainActivity, "Richiesta inviata alla coda J-GOV.", Toast.LENGTH_SHORT).show()
+                    openScreen(7)
+                }
+            }
+            .setNegativeButton("Annulla", null)
+            .show()
     }
 
     private fun filterChip(text: String, active: Boolean, onClick: () -> Unit): Button =
