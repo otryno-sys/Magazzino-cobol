@@ -98,7 +98,7 @@ Java_com_janus_neural_LlamaCppEngine_nativeLoadModel(
     release_model_locked();
 
     llama_model_params mparams = llama_model_default_params();
-    mparams.use_mmap = (use_mmap == JNI_TRUE);
+    mparams.load_mode = (use_mmap == JNI_TRUE) ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE;
     mparams.n_gpu_layers = 0; // CPU baseline in Phase 1.
 
     g_model = llama_model_load_from_file(path.c_str(), mparams);
