@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="JanusTheme" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/j_bg</item>
+        <item name="android:colorBackground">@color/j_bg</item>
+        <item name="android:colorPrimary">@color/j_accent_teal</item>
+        <item name="android:colorAccent">@color/j_accent_cyan</item>
+        <item name="android:textColorPrimary">@color/j_text</item>
+        <item name="android:textColorSecondary">@color/j_text_muted</item>
+        <item name="android:statusBarColor">@color/j_bg</item>
+        <item name="android:navigationBarColor">@color/j_surface</item>
+    </style>
+</resources>
